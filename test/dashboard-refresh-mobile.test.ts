@@ -115,10 +115,35 @@ test('fresh startup loads the latest saved session on Sunday instead of querying
  const helper=body.match(/function initialRecordedDate\([^\n]+\n/)![0],startup=body.split('\n').find(l=>l.startsWith("get('Recorded dates'"))!;
  let now=Date.parse('2026-10-18T11:10:00Z');class Clock extends Date{static now(){return now;}}
  const nodes:any={date:{value:''},to:{value:''},baseline:{value:''},status:{textContent:''}},loads:any[]=[];
- const ctx:any={Date:Clock,recordedDates:[],$:(id:string)=>nodes[id],get:async()=>({dates:[{tradeDate:'2026-10-15'},{tradeDate:'2026-10-16'}]}),load:()=>loads.push({date:nodes.date.value,baseline:nodes.baseline.value}),observationSessionClose:()=> '15:40',live(){},setInterval(){},renderSourceHealth(){}};
+ const ctx:any={Date:Clock,recordedDates:[],recordedDateIndex:[],$:(id:string)=>nodes[id],get:async()=>({dates:[{tradeDate:'2026-10-15'},{tradeDate:'2026-10-16'}]}),load:()=>loads.push({date:nodes.date.value,baseline:nodes.baseline.value}),observationSessionClose:()=> '15:40',live(){},setInterval(){},renderSourceHealth(){}};
  vm.createContext(ctx);vm.runInContext(helper+startup,ctx);await Promise.resolve();await Promise.resolve();
  assert.deepEqual(loads,[{date:'2026-10-16',baseline:'2026-10-15'}]);assert.equal(nodes.date.value,'2026-10-16');
  assert.equal(ctx.initialRecordedDate(['2026-10-16','2026-10-19','2026-02-30','bad']), '2026-10-16');
  now=Date.parse('2026-10-19T04:00:00Z');assert.equal(ctx.initialRecordedDate(['2026-10-16','2026-10-19']),'2026-10-19');assert.equal(ctx.initialRecordedDate(['2026-10-16']),'2026-10-16');
  now=Date.parse('2026-10-18T18:31:00Z');assert.equal(ctx.initialRecordedDate(['2026-10-19']),'2026-10-19','IST date, independently of host timezone');
+});
+
+test('selected session displays distinct marker counts and hides unavailable coverage',()=>{
+ const html=renderBusinessDashboardV1Html({} as any);
+ const markerCoverage=html.match(/function renderSessionMarkerCoverage\(date\)\{[\s\S]*?\n\}/)![0];
+ const target={hidden:true,textContent:''};
+ const ctx:any={
+  $:()=>target,
+  symbols:['NIFTY','SENSEX','BANKNIFTY'],
+  recordedDateIndex:[
+   {tradeDate:'2026-11-30',symbol:'NIFTY',markerCoverage:{state:'IN_PROGRESS',recordedMinutes:9,expectedMinutes:10}},
+   {tradeDate:'2026-11-30',symbol:'SENSEX',markerCoverage:null},
+   {tradeDate:'2026-11-27',symbol:'BANKNIFTY',markerCoverage:{state:'CLOSED_WINDOW',recordedMinutes:370,expectedMinutes:386}},
+  ],
+ };
+ vm.createContext(ctx);
+ vm.runInContext(markerCoverage,ctx);
+ ctx.renderSessionMarkerCoverage('2026-11-30');
+ assert.equal(target.hidden,false);
+ assert.equal(target.textContent,'Recorder minute markers · NIFTY 9/10 (90.0%) at page load');
+ ctx.renderSessionMarkerCoverage('2026-11-27');
+ assert.equal(target.textContent,'Recorder minute markers · BANKNIFTY 370/386 (95.9%)');
+ ctx.renderSessionMarkerCoverage('2026-11-26');
+ assert.equal(target.hidden,true);
+ assert.equal(target.textContent,'');
 });

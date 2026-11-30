@@ -27,12 +27,192 @@ const safeNum=x=>valid(x)?x:null;
 const freshQuote=q=>q&&q.state==='LIVE'&&valid(q.ageMs)&&q.ageMs>=-5000&&q.ageMs<=30000&&Date.now()-Date.parse(q.receivedAt||'')>=0&&Date.now()-Date.parse(q.receivedAt||'')<=30000&&Date.now()-Date.parse(q.observedAt||'')>=-5000&&Date.now()-Date.parse(q.observedAt||'')<=30000;
 const liveValue=(q,k)=>freshQuote(q)?safeNum(q[k]):null;
 function liveClock(){return new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Kolkata',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).format(new Date())}
-function currentLive(){return liveState==='OPEN'&&Date.now()-liveReceived<=20000?liveData:null}
+function currentLive(){const now=Date.now();return liveState==='OPEN'&&now-liveReceived<=20000&&now-Date.parse(liveData?.snap?.asOf||'')<=20000?liveData:null}
 function liveClear(reason){liveState=reason;liveData=null;liveReceived=0;if(source==='live')render()}
-async function liveFetch(url){const c=new AbortController(),id=setTimeout(()=>c.abort(),8000);try{const r=await fetch(url,{signal:c.signal,cache:'no-store',credentials:'omit'});if(!r.ok)throw Object.assign(new Error('HTTP '+r.status),{status:r.status});return await r.json()}finally{clearTimeout(id)}}
+async function liveFetch(url){
+ const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),8000);
+ try{
+  const response=await fetch(url,{signal:controller.signal,cache:'no-store',credentials:'omit'});
+  if(!response.ok){
+   const payload=response.status===503?await response.json().catch(()=>null):null;
+   const reason=payload?.error==='OUTSIDE_OPERATING_HOURS'?payload.error:null;
+   throw Object.assign(new Error('HTTP '+response.status),{status:response.status,reason});
+  }
+  return await response.json();
+ }finally{clearTimeout(timeout)}
+}
 function planPoll(delay){clearTimeout(liveTimer);if(source==='live')liveTimer=setTimeout(pollLive,delay)}
-async function pollLive(){if(source!=='live'||liveBusy)return;liveBusy=true;const gen=liveGeneration,selected=symbol;try{const params=new URLSearchParams();if(liveExpiry)params.set(selected+'_expiry',liveExpiry);const raw=await liveFetch(liveBase+'?'+params);if(gen!==liveGeneration||source!=='live'||symbol!==selected)return;if(!raw||raw.connected!==true||raw.connectionState!=='OPEN'||raw.source!=='KITE_WEBSOCKET_FULL'||raw.createsOrders!==false||!raw.snapshot||!Array.isArray(raw.snapshot.indices)){liveClear(typeof raw?.connectionState==='string'?raw.connectionState:'INVALID_FEED');liveFailure++;return}const snap=raw.snapshot,now=Date.now(),asOf=Date.parse(snap.asOf||'');if(!Number.isFinite(asOf)||now-asOf>20000||asOf-now>5000||snap.tradeDate!==new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date())){liveClear('STALE / SESSION MISMATCH');liveFailure++;return}const ix=snap.indices.find(x=>x?.symbol===selected);if(!ix||typeof ix.expiry!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(ix.expiry)){liveClear('EXPIRY UNAVAILABLE');liveFailure++;return}let legs=Array.isArray(ix.oiQuotes)?ix.oiQuotes:[],bandStatus='WS ±3';try{const p=await liveFetch(liveBase+'/premiums?'+new URLSearchParams({view:'ladder',symbol:selected,expiries:ix.expiry,nearby:'7'}));if(p.connected===true&&p.snapshot?.runtimeId===snap.runtimeId&&p.snapshot?.tradeDate===snap.tradeDate&&Array.isArray(p.snapshot.rows)){legs=p.snapshot.rows;bandStatus='WS ±7'}}catch(e){bandStatus='WS ±3 · wider band unavailable'}if(gen!==liveGeneration||source!=='live'||symbol!==selected)return;if(Date.now()-asOf>20000){liveClear('STALE SNAPSHOT');liveFailure++;return}liveData={snap,ix,legs,bandStatus};liveReceived=Date.now();liveState='OPEN';liveFailure=0;let histKey=selected+'|'+snap.tradeDate+'|'+snap.runtimeId;if(liveSelection!==histKey){liveHistory=[];liveSelection=histKey}let spot=liveValue(ix.spot,'price');if(spot!==null){liveHistory.push({time:liveClock(),spot});if(liveHistory.length>450)liveHistory.shift()}render()}catch(e){if(gen===liveGeneration&&source==='live'){liveFailure++;liveClear(e.status===429?'RATE LIMITED · BACKOFF':e.status?'HTTP '+e.status:'FEED UNREACHABLE · DNS/CORS/NETWORK')}}finally{liveBusy=false;if(source==='live')planPoll(gen!==liveGeneration?100:Math.min(60000,5000*Math.pow(2,Math.min(liveFailure,4))))}}
-function renderLive(){let x=currentLive(),ix=x?.ix||{},snap=x?.snap||{},spot=liveValue(ix.spot,'price'),future=liveValue(ix.future,'price'),pdc=liveValue(ix.spot,'pdc'),vix=liveValue(snap.vix,'price'),ch=spot!==null&&pdc!==null?spot-pdc:null,pct=ch!==null&&pdc>0?100*ch/pdc:null;let pcr=ix.coverage?.complete===true&&valid(ix.fullPcr)&&Date.now()-Date.parse(ix.pcrAt||'')<=30000&&Date.now()-Date.parse(ix.pcrAt||'')>=-5000?ix.fullPcr:null;let dte=ix.expiry&&snap.tradeDate?Math.round((Date.parse(ix.expiry)-Date.parse(snap.tradeDate))/86400000):null;$('clock').textContent=liveClock()+' IST';$('phase').textContent=x?'CONNECTED · CACHE':'NO VERIFIED LIVE VALUES';$('sourceBadge').textContent='KITE LIVE · '+(x?'CONNECTED':liveState==='OPEN'?'STALE':liveState);$('frame').textContent=x?'Snapshot '+new Date(snap.asOf).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata'})+' IST · read-only':'No replay substitution';$('sourceMode').value='live';$('regime').disabled=true;for(const id of ['play','speed','ff','prev','next','cursor','signal','submit','squareAll'])$(id).disabled=true;document.querySelectorAll('[data-index]').forEach(b=>b.classList.toggle('active',b.dataset.index===symbol));$('liveExpiry').hidden=false;$('liveExpiry').innerHTML='<option value="">Nearest expiry</option>'+((Array.isArray(ix.expiries)?ix.expiries:[]).filter(e=>typeof e==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(e)).map(e=>`<option value="${e}">${e}</option>`).join(''));$('liveExpiry').value=liveExpiry;renderWallet();$('quant-telemetry-strip').innerHTML=[tile('Spot & Futures',f(spot),`Fut ${f(future)} · ${signed(ch)} (${signed(pct)}%)<br>PDH / PDL —`),tile('India VIX & VRP',f(vix),'VRP unavailable','amber'),tile('Net PCR & ΔPCR',f(pcr,3),`WS full chain · ${f(safeNum(ix.coverage?.freshOi),0)}/${f(safeNum(ix.coverage?.expected),0)} fresh OI · ΔPCR —`,'accent'),tile('Dealer GEX & 0Γ','—','Greeks not supplied by this live feed','indigo'),tile('Max Pain & DTE','—',`${esc(ix.expiry)} · ${f(dte,0)} DTE`),tile('QUAD-ALIGN & Theta','—','Not validated on live feed','violet')].join('');let quotes=(x?.legs||[]).filter(q=>q?.identity?.symbol===symbol&&q.identity.expiry===ix.expiry&&valid(q.identity.strike)&&['CE','PE'].includes(q.identity.side));let strikes=[...new Set(quotes.map(q=>q.identity.strike))].sort((a,b)=>a-b),atm=ix.strike,at=strikes.indexOf(atm);if(at>=0)strikes=strikes.slice(Math.max(0,at-6),at+7);let max=Math.max(1,...quotes.map(q=>liveValue(q,'oi')??0));let oi=(q,c)=>{let n=liveValue(q,'oi');return n===null?'—':`${f(n/1e5,1)}L<small>Δ —</small><div class="bar"><i style="background:${c};width:${100*n/max}%"></i></div>`};let ltp=q=>q?`${f(liveValue(q,'price'))}<small>${freshQuote(q)?f(Math.max(0,Date.now()-Date.parse(q.observedAt))/1000,0)+'s':'STALE / MISSING'}</small>`:'—';$('chain').innerHTML=table(['CE OI Δ','CE IV','CE Δ / Θ','CE LTP','STRIKE','PE LTP','PE Δ / Θ','PE IV','PE OI Δ'],strikes.map(k=>{let ce=quotes.find(q=>q.identity.strike===k&&q.identity.side==='CE'),pe=quotes.find(q=>q.identity.strike===k&&q.identity.side==='PE');return `<tr class="${k===atm?'atm':''}"><td>${oi(ce,C.red)}</td><td>—</td><td>—</td><td>${ltp(ce)}</td><td class="strike">${k}${k===atm?'<small>ATM</small>':''}</td><td>${ltp(pe)}</td><td>—</td><td>—</td><td>${oi(pe,C.green)}</td></tr>`}));$('chainNote').textContent=x?`${ix.expiry} · ${x.bandStatus} · ${strikes.length} strikes · live quotes expire at 30s · no invented Greeks`:'Live feed unavailable — no values shown';$('contract').innerHTML='<option>Live display only</option>';if(gexView)drawBars('gexChart',[]);drawLines('intradaySpotChart',x?[{v:liveHistory.map(z=>z.spot),c:C.cyan}]:[],x?liveHistory.map(z=>z.time):[]);$('chartTime').textContent='Live samples since opening · '+liveClock();drawLines('expiryPayoffChart',[]);$('greeks').innerHTML='Net Greeks unavailable in read-only live mode';$('ticketRead').textContent='Paper execution remains in recorded replay until live fill lifecycle is validated. No live broker orders.';$('submit').textContent='LIVE VIEW ONLY';renderPositions();$('events').innerHTML=table(['Time','Event','Status'],[]);$('heavy').innerHTML=table(['Constituent / Sector','Weight %','Chg %','Index Pts'],heavyNames().map(k=>{let q=(Array.isArray(snap.participation)?snap.participation:[]).find(q=>q?.identity?.label===k);let n=liveValue(q,'changePct');return row([esc(k),'—',n===null?'—':`<span class="${sg(n)}">${signed(n)}%</span>`,'—'])}));renderJournal();$('message').textContent=x?'Verified source contract · view only':'Live data unavailable. Automatic bounded retry; replay data is not displayed as live.';}
+function liveBandRows(quotes, ix) {
+ const strikes=Array.isArray(ix.strikes)?ix.strikes:[];
+ const center=strikes.indexOf(ix.strike);
+ const band=center<0?[]:strikes.slice(Math.max(0,center-7),center+8);
+ const byStrike=new Map(band.map(strike=>[strike,{}]));
+ for(const q of quotes){
+  const id=q?.identity;
+  if(id?.symbol!==ix.symbol||id.expiry!==ix.expiry||!['CE','PE'].includes(id.side))continue;
+  const pair=byStrike.get(id.strike);
+  if(pair)pair[id.side]=Object.hasOwn(pair,id.side)?null:q;
+ }
+ return [...byStrike].map(([strike,pair])=>({strike,...pair}));
+}
+function liveBandPcr(rows) {
+ const legs=rows.flatMap(row=>[row.CE,row.PE]);
+ const fresh=legs.filter(q=>{const oi=liveValue(q,'oi');return oi!==null&&oi>=0;});
+ const times=fresh.map(q=>Date.parse(q.observedAt));
+ const ce=rows.reduce((total,row)=>total+(liveValue(row.CE,'oi')??0),0);
+ const pe=rows.reduce((total,row)=>total+(liveValue(row.PE,'oi')??0),0);
+ const complete=rows.length===15&&fresh.length===30&&Math.max(...times)-Math.min(...times)<=30000&&ce>0;
+ return {fresh:fresh.length,value:complete?pe/ce:null};
+}
+async function pollLive() {
+ if(source!=='live'||liveBusy)return;
+ liveBusy=true;
+ const gen=liveGeneration,selected=symbol;
+ const isCurrent=()=>gen===liveGeneration&&source==='live'&&symbol===selected;
+ try{
+  const params=new URLSearchParams();
+  if(liveExpiry)params.set(selected+'_expiry',liveExpiry);
+  const raw=await liveFetch(liveBase+'?'+params);
+  if(!isCurrent())return;
+  if(raw?.connected!==true||raw.connectionState!=='OPEN'||raw.source!=='KITE_WEBSOCKET_FULL'||raw.createsOrders!==false||!Array.isArray(raw.snapshot?.indices)){
+   liveClear(typeof raw?.connectionState==='string'?raw.connectionState:'INVALID_FEED');
+   liveFailure++;
+   return;
+  }
+  const snap=raw.snapshot,now=Date.now(),asOf=Date.parse(snap.asOf||'');
+  const sessionDate=new Date(now+19800000).toISOString().slice(0,10);
+  if(!Number.isFinite(asOf)||now-asOf>20000||asOf-now>5000||snap.tradeDate!==sessionDate){
+   liveClear('STALE / SESSION MISMATCH');
+   liveFailure++;
+   return;
+  }
+  const ix=snap.indices.find(x=>x?.symbol===selected);
+  if(!ix||typeof ix.expiry!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(ix.expiry)){
+   liveClear('EXPIRY UNAVAILABLE');
+   liveFailure++;
+   return;
+  }
+  const legs=Array.isArray(ix.oiQuotes)?ix.oiQuotes:[];
+  liveData={snap,ix,legs,bandStatus:'Wider ladder pending'};
+  liveReceived=now;
+  liveState='OPEN';
+  liveFailure=0;
+  const histKey=selected+'|'+snap.tradeDate+'|'+snap.runtimeId;
+  if(liveSelection!==histKey){liveHistory=[];liveSelection=histKey}
+  const spot=liveValue(ix.spot,'price');
+  if(spot!==null){
+   liveHistory.push({time:liveClock(),spot});
+   if(liveHistory.length>450)liveHistory.shift();
+  }
+  render();
+  try{
+   const p=await liveFetch(liveBase+'/premiums?'+new URLSearchParams({view:'ladder',symbol:selected,expiries:ix.expiry,nearby:'7'}));
+   if(!isCurrent()||currentLive()?.snap!==snap)return;
+   if(p.connected!==true||p.connectionState!=='OPEN'){
+    liveClear(typeof p.connectionState==='string'?p.connectionState:'FEED UNAVAILABLE');
+    liveFailure++;
+    return;
+   }
+   const wide=p.snapshot;
+   const rows=p.createsOrders===false&&wide?.runtimeId===snap.runtimeId&&wide?.tradeDate===snap.tradeDate&&Array.isArray(wide.rows)
+    ?liveBandRows(wide.rows,ix):[];
+   const wideQuotes=rows.flatMap(row=>[row.CE,row.PE]).filter(Boolean);
+   if(wideQuotes.length){
+    const merged=new Map(legs.map(q=>[q.identity?.token,q]));
+    for(const q of wideQuotes){
+     const prior=merged.get(q.identity.token);
+     if(!prior||!freshQuote(prior)||freshQuote(q)&&Date.parse(q.observedAt)>=Date.parse(prior.observedAt))merged.set(q.identity.token,q);
+    }
+    liveData.legs=[...merged.values()];
+    liveData.bandStatus='WS ATM ±7';
+   }else liveData.bandStatus='Wider ladder unavailable';
+   render();
+  }catch(e){
+   if(!isCurrent()||currentLive()?.snap!==snap)return;
+   liveData.bandStatus=e.status===429?'Wider ladder rate limited':'Wider ladder unavailable';
+   if(e.status===429)liveFailure=1;
+   render();
+  }
+ }catch(e){
+  if(isCurrent()){
+   liveFailure++;
+   liveClear(e.reason||(e.status===429?'RATE LIMITED · BACKOFF':e.status?'HTTP '+e.status:'FEED UNREACHABLE'));
+  }
+ }finally{
+  liveBusy=false;
+  if(source==='live')planPoll(gen!==liveGeneration?100:Math.min(60000,5000*Math.pow(2,Math.min(liveFailure,4))));
+ }
+}
+function renderLive(){
+ const x=currentLive(),ix=x?.ix||{},snap=x?.snap||{};
+ const spot=liveValue(ix.spot,'price'),future=liveValue(ix.future,'price'),pdc=liveValue(ix.spot,'pdc');
+ const vix=liveValue(snap.vix,'price'),vixChange=liveValue(snap.vix,'changePct');
+ const ch=spot!==null&&pdc>0?spot-pdc:null,pct=ch!==null?100*ch/pdc:null;
+ const basis=spot!==null&&future!==null?safeNum(ix.futuresBasis):null;
+ const rows=liveBandRows(x?.legs||[],ix),band=liveBandPcr(rows);
+ const pcrAge=Date.now()-Date.parse(ix.pcrAt||''),pcrReceiptAge=Date.now()-Date.parse(ix.pcrReceivedAt||'');
+ const skew=ix.coverage?.sourceSkewMs;
+ const pcr=ix.coverage?.complete===true&&valid(ix.fullPcr)&&valid(skew)&&skew>=0&&pcrAge>=-5000&&pcrAge+skew<=30000&&pcrReceiptAge>=0&&pcrReceiptAge<=30000?ix.fullPcr:null;
+ const rest=ix.pcrSnapshot,restAge=Date.now()-Date.parse(rest?.checkedAt||'');
+ const wsCoverage=ix.coverage?.expected>0?f(ix.coverage.freshOi,0)+'/'+f(ix.coverage.expected,0)+' fresh OI':'Waiting for chain coverage';
+ const restReason=rest&&restAge>=0&&restAge<=90000&&rest.state==='INCOMPLETE'&&typeof rest.reason==='string'?'<br>Kite REST · '+esc(rest.reason.replaceAll('_',' ').toLowerCase()):'';
+ const dte=ix.expiry&&snap.tradeDate?Math.round((Date.parse(ix.expiry)-Date.parse(snap.tradeDate))/86400000):null;
+ $('clock').textContent=liveClock()+' IST';
+ $('phase').textContent=x?'CONNECTED · CACHE':'NO VERIFIED LIVE VALUES';
+ $('sourceBadge').textContent='KITE LIVE · '+(x?'CONNECTED':liveState==='OPEN'?'STALE':liveState);
+ $('frame').textContent=x?'Snapshot '+new Date(snap.asOf).toLocaleTimeString('en-IN',{timeZone:'Asia/Kolkata'})+' IST · read-only':'Waiting for a verified live snapshot';
+ $('sourceMode').value='live';
+ $('regime').disabled=true;
+ for(const id of ['play','speed','ff','prev','next','cursor','signal','submit','squareAll'])$(id).disabled=true;
+ document.querySelectorAll('[data-index]').forEach(b=>b.classList.toggle('active',b.dataset.index===symbol));
+ const expirySelect=$('liveExpiry');
+ expirySelect.hidden=false;
+ const expiryOptions=Array.isArray(ix.expiries)?ix.expiries.filter(e=>typeof e==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(e)):[];
+ if(x&&(expirySelect.dataset.symbol!==symbol||expirySelect.dataset.expiries!==expiryOptions.join('|'))){
+  expirySelect.innerHTML='<option value="">Nearest expiry</option>'+expiryOptions.map(e=>`<option value="${e}">${e}</option>`).join('');
+  expirySelect.dataset.symbol=symbol;
+  expirySelect.dataset.expiries=expiryOptions.join('|');
+ }
+ expirySelect.disabled=!x;
+ expirySelect.value=liveExpiry;
+ renderWallet();
+ $('quant-telemetry-strip').innerHTML=[
+  tile('Spot & Futures',f(spot),`Fut ${f(future)} · Basis ${signed(basis)}<br>PDC ${f(pdc)} · ${pct===null?'—':signed(pct)+'%'}`),
+  tile('Intraday Spot Levels',f(liveValue(ix.spot,'dayOpen')),`Open · High ${f(liveValue(ix.spot,'dayHigh'))} · Low ${f(liveValue(ix.spot,'dayLow'))}`),
+  tile('India VIX',f(vix),vixChange===null?'Change —':signed(vixChange)+'% vs PDC','amber'),
+  tile('Full OI PCR · WS',f(pcr,3),wsCoverage+restReason,'accent'),
+  tile('ATM ±7 OI PCR · WS',f(band.value,3),`${band.fresh}/30 fresh OI · ${esc(ix.expiry)} · ${f(dte,0)} DTE`,'accent'),
+  tile('Futures OI & Volume',f(liveValue(ix.future,'oi'),0),`Volume ${f(liveValue(ix.future,'volume'),0)}`,'violet')
+ ].join('');
+ const max=Math.max(1,...rows.flatMap(row=>[liveValue(row.CE,'oi')??0,liveValue(row.PE,'oi')??0]));
+ const oi=(q,c)=>{
+  const n=liveValue(q,'oi');
+  return n===null?'—':`${f(n/1e5,1)}L<div class="bar"><i style="background:${c};width:${100*n/max}%"></i></div>`;
+ };
+ const ltp=q=>q?`${f(liveValue(q,'price'))}<small>${freshQuote(q)?f(Math.max(0,Date.now()-Date.parse(q.observedAt))/1000,0)+'s':'STALE / MISSING'}</small>`:'—';
+ const depth=q=>`${f(liveValue(q,'bid'))} / ${f(liveValue(q,'ask'))}`;
+ $('chain').innerHTML=table(['CE OI','CE BID / ASK','CE LTP','STRIKE','PE LTP','PE BID / ASK','PE OI'],rows.map(({strike,CE,PE})=>
+  `<tr class="${strike===ix.strike?'atm':''}"><td>${oi(CE,C.red)}</td><td>${depth(CE)}</td><td>${ltp(CE)}</td><td class="strike">${strike}${strike===ix.strike?'<small>ATM</small>':''}</td><td>${ltp(PE)}</td><td>${depth(PE)}</td><td>${oi(PE,C.green)}</td></tr>`));
+ $('chainNote').textContent=x?`${ix.expiry} · ${x.bandStatus} · ${rows.length} listed strikes · quotes expire at 30s`:'Live feed unavailable';
+ $('contract').innerHTML='<option>Live display only</option>';
+ if(gexView)drawBars('gexChart',[]);
+ drawLines('intradaySpotChart',x?[{v:liveHistory.map(z=>z.spot),c:C.cyan}]:[],x?liveHistory.map(z=>z.time):[]);
+ $('chartTime').textContent='Live samples since opening · '+liveClock();
+ drawLines('expiryPayoffChart',[]);
+ $('greeks').textContent='Live IV and Greeks unavailable from Kite ticks';
+ $('ticketRead').textContent='Paper execution is available in recorded replay.';
+ $('submit').textContent='LIVE VIEW ONLY';
+ renderPositions();
+ $('events').innerHTML=table(['Time','Event','Status'],[]);
+ $('heavy').innerHTML=table(['Constituent / Sector','Chg %','Quote status'],heavyNames().map(k=>{
+  const q=(Array.isArray(snap.participation)?snap.participation:[]).find(quote=>quote?.identity?.label===k);
+  const n=liveValue(q,'changePct');
+  return row([esc(k),n===null?'—':`<span class="${sg(n)}">${signed(n)}%</span>`,n!==null?'Live':q?.state==='WAITING'?'Waiting for tick':q&&!freshQuote(q)?'Stale':'Unavailable']);
+ }));
+ renderJournal();
+ $('message').textContent=x?'Read-only Kite feed':'Live data unavailable · '+liveState;
+}
+
 render=function(){if(source==='live'){renderLive();return}for(const id of ['play','speed','ff','prev','next','cursor','signal','submit','squareAll'])$(id).disabled=false;$('liveExpiry').hidden=true;originalRender()};submit=function(){if(source==='live')return msg('Live paper orders are locked');return originalSubmit()};step=function(n){if(source==='live')return;return originalStep(n)};play=function(){if(source==='live')return;return originalPlay()};
 function startLive(){pause();liveGeneration++;liveState='CONNECTING';liveData=null;liveReceived=0;liveExpiry='';liveHistory=[];liveSelection='';source='live';render();planPoll(0)}
 function stopLive(){liveGeneration++;clearTimeout(liveTimer);liveData=null;liveHistory=[];liveExpiry=''}

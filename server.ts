@@ -25,6 +25,7 @@ import { dbInit, dbInsert, dbLoadRecent, dbIsConfigured } from "./db.js";
 import { startCasClosingMemoryRuntime } from "./cas-closing-memory-runtime.js";
 import { ensureH1DerivedSchema } from "./h1-derived-db.js";
 import { recordH1FromRuntimeSnapshot } from "./h1-runtime-bridge.js";
+import { captureH1OptionReceipt, captureH1SpotReceipt, hasH1ReceiptClockPilot, linkH1ReceiptClockPilot, sealH1ReceiptClockPilot, startH1ReceiptClockPilot } from "./h1-receipt-clock-shadow.js";
 import { collectH1LiveSelectorDecisions } from "./h1-live-selector-registry.js";
 import { persistKiteAuthoritySession, resolveKiteAuthoritySession, getKiteAuthorityPublicStatus, kiteSessionIdMatchesFingerprint, type KiteAuthorityResolvedSession } from "./kite-session-authority.js";
 import { resolveVerifiedKiteAuthoritySession, markKiteBrokerSessionRejected, readKiteBrokerSessionCheck, isKiteBrokerSessionRejected } from './kite-broker-session-guard.js';
@@ -5468,7 +5469,8 @@ function findOptionInstrument(
 async function fetchKiteQuote(
   accessToken: string,
   symbols: string[],
-  retriesLeft = 2
+  retriesLeft = 2,
+  onReceived?: (receivedAt: string) => void,
 ): Promise<any> {
   if(isKiteBrokerSessionRejected(KITE_API_KEY,accessToken))return null;
   try {
@@ -5494,7 +5496,7 @@ async function fetchKiteQuote(
       console.warn(`[KITE] HTTP ${response.status}, retrying in ${delayMs}ms (${retriesLeft} attempt(s) left) for ${symbols.length} symbols`);
       await response.body?.cancel().catch(() => {});
       await new Promise((resolve) => setTimeout(resolve, delayMs));
-      return fetchKiteQuote(accessToken, symbols, retriesLeft - 1);
+      return fetchKiteQuote(accessToken, symbols, retriesLeft - 1, onReceived);
     }
 
     if (!response.ok) {
@@ -5510,6 +5512,7 @@ async function fetchKiteQuote(
 
     const data = await response.json();
     if (data.status === "success" && data.data) {
+      onReceived?.(new Date().toISOString());
       console.log(`[KITE] Quote fetch successful for ${symbols.length} symbols`);
       return data.data;
     }
@@ -5526,7 +5529,7 @@ async function fetchKiteQuote(
       const delayMs = 250 * (3 - retriesLeft);
       console.warn(`[KITE] Quote fetch threw (${err instanceof Error ? err.message : err}), retrying in ${delayMs}ms (${retriesLeft} attempt(s) left) for ${symbols.length} symbols`);
       await new Promise((resolve) => setTimeout(resolve, delayMs));
-      return fetchKiteQuote(accessToken, symbols, retriesLeft - 1);
+      return fetchKiteQuote(accessToken, symbols, retriesLeft - 1, onReceived);
     }
     console.error("[KITE] Quote fetch error (out of retries):", err instanceof Error ? err.message : err);
     return null;
@@ -6555,13 +6558,17 @@ async function fetchIndexData(
   };
 
   try {
+    startH1ReceiptClockPilot(baseMetrics, symbol, timestamp, process.env.OPTIONPILOT_H1_RECEIPT_CLOCK_PILOT_DATE);
+    const receiptPilot = hasH1ReceiptClockPilot(baseMetrics);
     console.log(`\n========== [${symbol}] STARTING FETCH ==========`);
 
     // Fetch spot price and India VIX
     const indexSymbol = INDEX_SYMBOLS[symbol as keyof typeof INDEX_SYMBOLS];
     const vixSymbol = INDEX_SYMBOLS.INDIA_VIX;
 
-    const quoteData = await fetchKiteQuote(accessToken, [indexSymbol, vixSymbol]);
+    let spotReceivedAt: string | null = null;
+    const quoteData = await fetchKiteQuote(accessToken, [indexSymbol, vixSymbol], 2,
+      receiptPilot ? at => { spotReceivedAt = at; } : undefined);
 
     if (!quoteData) {
       baseMetrics.error = "Failed to fetch spot prices from Kite";
@@ -6571,6 +6578,7 @@ async function fetchIndexData(
 
     // Parse spot data
     const spotQuote = quoteData[indexSymbol];
+    if (receiptPilot && spotQuote) captureH1SpotReceipt(baseMetrics, spotReceivedAt, parseKiteTimestampToUtcIso(spotQuote.timestamp));
     if (!spotQuote) {
       baseMetrics.error = `No data for ${indexSymbol}`;
       console.error(`[${symbol}] ${baseMetrics.error}`);
@@ -6843,7 +6851,9 @@ async function fetchIndexData(
           continue;
         }
 
-        const optionQuotes = await fetchKiteQuote(accessToken, symbolsToFetch);
+        let optionReceivedAt: string | null = null;
+        const optionQuotes = await fetchKiteQuote(accessToken, symbolsToFetch, 2,
+          receiptPilot ? at => { optionReceivedAt = at; } : undefined);
 
         if (optionQuotes) {
           const allOptionInstruments = [...Object.values(ceInstruments), ...Object.values(peInstruments)];
@@ -6865,6 +6875,10 @@ async function fetchIndexData(
             if (ceInst) {
               const q = optionQuotes[`${optExchange}:${ceInst.tradingsymbol}`];
               if (q) {
+                if (receiptPilot) captureH1OptionReceipt(baseMetrics, expiryDate, strike, "CE", {
+                  receivedAt: optionReceivedAt, packetAt: parseKiteTimestampToUtcIso(q.timestamp),
+                  lastTradeAt: parseKiteTimestampToUtcIso(q.last_trade_time),
+                });
                 const dayHigh = q.ohlc?.high || q.last_price;
                 const dayLow = q.ohlc?.low || q.last_price;
                 const levels = pdhPdlMap.get(ceInst.instrument_token) || { pdh: 0, pdl: 0 };
@@ -6917,6 +6931,10 @@ async function fetchIndexData(
             if (peInst) {
               const q = optionQuotes[`${optExchange}:${peInst.tradingsymbol}`];
               if (q) {
+                if (receiptPilot) captureH1OptionReceipt(baseMetrics, expiryDate, strike, "PE", {
+                  receivedAt: optionReceivedAt, packetAt: parseKiteTimestampToUtcIso(q.timestamp),
+                  lastTradeAt: parseKiteTimestampToUtcIso(q.last_trade_time),
+                });
                 const dayHigh = q.ohlc?.high || q.last_price;
                 const dayLow = q.ohlc?.low || q.last_price;
                 const levels = pdhPdlMap.get(peInst.instrument_token) || { pdh: 0, pdl: 0 };
@@ -7050,11 +7068,16 @@ async function refreshMarketSnapshot(
     const latencyStartedAt = Date.now();
     const sharedResults = await marketRefreshSingleFlight.run(
       marketAuthorityKey(session.accessToken),
-      () => Promise.all([
-        fetchIndexData(session.accessToken, "NIFTY"),
-        fetchIndexData(session.accessToken, "BANKNIFTY"),
-        fetchIndexData(session.accessToken, "SENSEX"),
-      ]),
+      async () => {
+        const collected = await Promise.all([
+          fetchIndexData(session.accessToken, "NIFTY"),
+          fetchIndexData(session.accessToken, "BANKNIFTY"),
+          fetchIndexData(session.accessToken, "SENSEX"),
+        ]);
+        const readyAt = new Date().toISOString();
+        for (const market of collected) sealH1ReceiptClockPilot(market, readyAt);
+        return collected;
+      },
       MARKET_REFRESH_REUSE_MS,
     );
     console.log(`[LATENCY][MARKET_REFRESH_UPSTREAM] ms=${Date.now() - latencyStartedAt}`);
@@ -7062,6 +7085,7 @@ async function refreshMarketSnapshot(
     // snapshot. Keep the upstream fetch shared but give every session its own
     // object graph so one dashboard cannot alter another dashboard's state.
     const results = structuredClone(sharedResults) as IndexMetrics[];
+    for (let i = 0; i < results.length; i++) linkH1ReceiptClockPilot(sharedResults[i], results[i]);
     const snapshot: Record<string, IndexMetrics> = {
       NIFTY: results[0],
       BANKNIFTY: results[1],

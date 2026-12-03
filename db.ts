@@ -613,7 +613,7 @@ export function dbSharedPoolForLadder() { return getPool(); }
  * committed row is visible under READ COMMITTED. Errors never claim persistence.
  */
 export async function dbSaveResearchMemoryOnce(payload: { memoryKey: string; version: string }): Promise<boolean> {
-  if (!['CAS_CLOSING_FIXED_CONTRACT_MEMORY_V1','INTRADAY_NOTABLE_EVENT_V1','INTRADAY_PREMIUM_RESPONSE_V1','INTRADAY_MEMORY_SESSION_RECEIPT_V1',DASHBOARD_WATCH_OI_KIND].includes(payload.version)) throw new Error('RESEARCH_MEMORY_VERSION_INVALID');
+  if (!['CAS_CLOSING_FIXED_CONTRACT_MEMORY_V1','INTRADAY_NOTABLE_EVENT_V1','INTRADAY_PREMIUM_RESPONSE_V1','INTRADAY_MEMORY_SESSION_RECEIPT_V1','H1_RECEIPT_CLOCK_SHADOW_V1',DASHBOARD_WATCH_OI_KIND].includes(payload.version)) throw new Error('RESEARCH_MEMORY_VERSION_INVALID');
   const p = getPool();
   if (!p) throw new Error('CAS_MEMORY_DATABASE_UNAVAILABLE');
   const client = await p.connect();

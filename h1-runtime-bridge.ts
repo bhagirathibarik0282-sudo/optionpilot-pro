@@ -1,6 +1,7 @@
 import { queueIntradayMemoryCycle } from "./intraday-observation-memory-runtime.js";
 import { recordH1Snapshot, type H1IndexInput, type H1TruthVerdict } from "./h1-recorder-adapter.js";
-import { dbInsert } from "./db.js";
+import { dbInsert, dbSaveResearchMemoryOnce } from "./db.js";
+import { buildH1ReceiptClockShadow } from "./h1-receipt-clock-shadow.js";
 import { bindH1ForwardCandidateDecisions } from "./h1-forward-candidate-decision-binding.js";
 
 export const H1_RUNTIME_BRIDGE_VERSION = "H1_RUNTIME_BRIDGE_V1" as const;
@@ -265,6 +266,18 @@ export async function recordH1FromRuntimeSnapshot(
         bindingVersion: binding.version,
         calculationVersion,
       });
+    }
+
+    // A diagnostic failure must not interrupt the existing recorder or its
+    // candidate writes, even if the shadow frame builder itself throws.
+    const warnShadow = (err: unknown) => {
+      console.warn("[H1_RECEIPT_CLOCK_SHADOW] capture failed:", err instanceof Error ? err.message : err);
+    };
+    try {
+      const shadow = buildH1ReceiptClockShadow(raw, market, truthVerdict);
+      if (shadow) void dbSaveResearchMemoryOnce(shadow).catch(warnShadow);
+    } catch (err) {
+      warnShadow(err);
     }
   }
 

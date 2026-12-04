@@ -1,3 +1,4 @@
+import { evaluateNiftyC3PaperEntry, evaluateNiftyC3Signal } from '../nifty-c3-shadow-decision.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
@@ -199,11 +200,19 @@ test('NIFTY C3 captures its own same-day afternoon CE depth alongside NIFTY PE',
       receivedAt, packetAt, lastTradeAt: packetAt, bidQty: 65, askQty: 65, lotSize: 65,
     }, "Current Expiry");
   }
-  sealH1ReceiptClockPilot(market, readyAt);
+  const indexFetchCompletedAt = {
+    NIFTY: "2026-12-04T07:30:06.000Z",
+    BANKNIFTY: "2026-12-04T07:30:07.000Z",
+    SENSEX: readyAt,
+  };
+  sealH1ReceiptClockPilot(market, readyAt, indexFetchCompletedAt);
   const ce = buildH1ReceiptClockShadow(market, market, "TRUE", "NIFTY_C3");
   const pe = buildH1ReceiptClockShadow(market, market, "TRUE", true);
   assert.equal(ce.variant, "CE_C3_PM_VWAP_CW50");
   assert.equal(ce.side, "CE");
+  assert.deepEqual(ce.indexFetchCompletedAt, indexFetchCompletedAt);
+  assert.equal(ce.snapshotReadyAt, readyAt);
+  assert.equal(pe.indexFetchCompletedAt, undefined);
   assert.equal(pe.side, "PE");
   assert.notEqual(ce.memoryKey, pe.memoryKey);
   assert.equal(masterV3ReceiptLegAt(ce, readyAt, expiry, strike, "CE", "BUY")?.quantity, 65);
@@ -213,6 +222,12 @@ test('NIFTY C3 captures its own same-day afternoon CE depth alongside NIFTY PE',
   });
   assert.equal(audit.byIndex.NIFTY.frames, 1);
   assert.equal(audit.niftyC3.frames, 1);
+  assert.deepEqual(audit.niftyC3.indexTiming, {
+    framesWithIndexTiming: 1,
+    framesWithQuoteTiming: 1,
+    lastQuoteReceiptToNiftyCompletion: { minMs: 1000, medianMs: 1000, maxMs: 1000 },
+    niftyCompletionToSnapshotReady: { minMs: 2000, medianMs: 2000, maxMs: 2000 },
+  });
   assert.equal(audit.strict30sNiftyC3Evidence, true);
   for (const [startedAt, date] of [[start, tradeDate], [from, tradeDate]]) {
     const other = fixture();
@@ -224,6 +239,40 @@ test('NIFTY C3 captures its own same-day afternoon CE depth alongside NIFTY PE',
 
 const source = p => readFileSync(new URL('../' + p, import.meta.url), 'utf8');
 const withStrippedTypes = s => stripTypeScriptTypes(s.replace(/^import[\s\S]*?;\n/gm,'').replace(/^export /gm,''));
+test('market refresh records each index completion before sealing the shared snapshot', async () => {
+  const server = source('server.ts');
+  const start = server.indexOf('const sharedResults = await marketRefreshSingleFlight.run(');
+  const end = server.indexOf('console.log(`[LATENCY][MARKET_REFRESH_UPSTREAM]', start);
+  assert.ok(start >= 0 && end > start);
+  const pending = new Map();
+  const sealed = [];
+  const baseMs = Date.parse('2026-12-04T07:30:00Z');
+  let now = baseMs;
+  const c = vm.createContext({
+    Date: class extends Date { constructor() { super(now); } },
+    marketRefreshSingleFlight: { run: (_, collect) => collect() },
+    marketAuthorityKey: () => 'test', MARKET_REFRESH_REUSE_MS: 1000,
+    session: { accessToken: 'test' },
+    fetchIndexData: (_, symbol) => new Promise(resolve => pending.set(symbol, resolve)),
+    sealH1ReceiptClockPilot: (market, readyAt, times) => sealed.push({ market, readyAt, ...times }),
+  });
+  const result = vm.runInContext(withStrippedTypes(`(async () => {
+    ${server.slice(start, end)}
+    return sharedResults;
+  })()`), c);
+  for (const [symbol, delay] of [['NIFTY', 1000], ['SENSEX', 2000], ['BANKNIFTY', 4000]]) {
+    now = baseMs + delay;
+    pending.get(symbol)(symbol);
+    await new Promise(setImmediate);
+  }
+  assert.deepEqual(Array.from(await result), ['NIFTY', 'BANKNIFTY', 'SENSEX']);
+  assert.equal(sealed.length, 3);
+  assert.deepEqual(sealed[0], {
+    market: 'NIFTY', readyAt: '2026-12-04T07:30:04.000Z', NIFTY: '2026-12-04T07:30:01.000Z',
+    BANKNIFTY: '2026-12-04T07:30:04.000Z', SENSEX: '2026-12-04T07:30:02.000Z',
+  });
+});
+
 test('real H1 bridge preserves normalized start-time path and writes separately only when piloted', async () => {
   const live = [], shadow = [];
   const c = vm.createContext({ console, buildH1ReceiptClockShadow,
@@ -299,4 +348,67 @@ test('diagnostic failure does not interrupt live recorder or selector evidence',
   assert.equal(result.attempted, 1);
   assert.ok(written.includes('LIVE'));
   assert.ok(written.includes('H1_EXECUTION_CANDIDATE_DECISION'));
+});
+
+test('NIFTY C3 reports a fixed CE signal only with fully available causal inputs', () => {
+  const input = {
+    symbol: "NIFTY", snapshotId: "nifty-c3-1300", observedAt: "2026-12-04T13:00:00+05:30",
+    readyAt: "2026-12-04T13:00:08+05:30", expiry: "2026-12-08", spot: 25500, vwap: 25495,
+    calls: [{strike: 25500, openInterest: 10}, {strike: 25550, openInterest: 20}],
+    hasPutBook: true,
+    fiveMinute: {closedAt: "2026-12-04T13:00:00+05:30", coveredWeight: 0.35,
+      returnVsPreviousClosePct: 0.16, slope15mPct: 0.06, aboveSessionLowPct: 0.15,
+      sectorCount: 5, bullishSectorFraction: 0.60},
+  };
+  const decision = evaluateNiftyC3Signal(input);
+  assert.equal(decision.reason, "CAUSAL_RISE");
+  assert.equal(decision.strike, 25500);
+  assert.equal(decision.side, "CE");
+  assert.equal(evaluateNiftyC3Signal({...input, spot: 25501}).reason, "CALL_WALL_GAP_UNDER_50");
+  assert.equal(evaluateNiftyC3Signal({...input, fiveMinute: null}).reason, "CAUSAL_BAR_MISSING");
+  assert.equal(evaluateNiftyC3Signal({...input, fiveMinute: {...input.fiveMinute, coveredWeight: 0.25}}).reason,
+    "CAUSAL_INPUT_COVERAGE_INVALID");
+  assert.equal(evaluateNiftyC3Signal({...input, fiveMinute: {...input.fiveMinute,
+    closedAt: "2026-12-04T13:00:01+05:30"}}).reason, "CAUSAL_BAR_UNAVAILABLE_AT_SIGNAL");
+  assert.equal(evaluateNiftyC3Signal({...input, fiveMinute: {...input.fiveMinute,
+    bullishSectorFraction: 0.59}}).reason, "CAUSAL_RULE_NOT_MET");
+  assert.equal(evaluateNiftyC3Signal({...input, fiveMinute: {...input.fiveMinute,
+    returnVsPreviousClosePct: 0.1, slope15mPct: 0.09, bullishSectorFraction: 0.59}}).reason,
+    "CAUSAL_RECOVERY");
+});
+
+test('NIFTY C3 uses the next fixed-contract ask and rejects stale, shallow, wide or earlier frames', () => {
+  const session = "2026-12-04";
+  const signal = {
+    decision: "SIGNAL", reason: "CAUSAL_RISE", snapshotId: "c3-signal",
+    observedAt: "2026-12-04T13:00:00+05:30", readyAt: "2026-12-04T13:00:10+05:30",
+    expiry, strike: 25550, side: "CE",
+  };
+  const market = fixture({snapshotId: 'c3-next'});
+  const opt = market.expiries[0].ceStrikes[0];
+  opt.bid = 150.5;
+  opt.ask = 151;
+  market.expiries[0].expiry = "Current Expiry";
+  const startedAt = "2026-12-04T13:01:00+05:30";
+  const packetAt = "2026-12-04T13:01:02+05:30";
+  const receivedAt = "2026-12-04T13:01:04+05:30";
+  const readyAt = "2026-12-04T13:01:07+05:30";
+  startH1ReceiptClockPilot(market, "NIFTY", startedAt, undefined, undefined, session);
+  captureH1SpotReceipt(market, receivedAt, packetAt);
+  captureH1OptionReceipt(market, expiry, opt.strike, "CE", {
+    receivedAt, packetAt, lastTradeAt: packetAt, bidQty: 65, askQty: 65, lotSize: 65,
+  }, "Current Expiry");
+  sealH1ReceiptClockPilot(market, readyAt);
+  const frame = buildH1ReceiptClockShadow(market, market, "TRUE", "NIFTY_C3");
+  const entry = evaluateNiftyC3PaperEntry(signal, frame);
+  assert.equal(entry.decision, "PAPER_ENTRY_ELIGIBLE");
+  assert.equal(entry.entryAsk, 151);
+  assert.equal(entry.paperQuantity, 65);
+  assert.equal(evaluateNiftyC3PaperEntry({...signal, strike: 25500}, frame).reason, "ENTRY_CONTRACT_MISMATCH");
+  assert.equal(evaluateNiftyC3PaperEntry({...signal, snapshotId: frame.snapshotId}, frame).reason, "ENTRY_SNAPSHOT_UNAVAILABLE");
+  const withLeg = attributes => ({...frame, options: [{...frame.options[0], ...attributes}]});
+  assert.equal(evaluateNiftyC3PaperEntry(signal, withLeg({askQty: 64})).reason, "ENTRY_ONE_LOT_ASK_UNAVAILABLE");
+  assert.equal(evaluateNiftyC3PaperEntry(signal, withLeg({ask: 152})).reason, "ENTRY_SPREAD_OVER_LIMIT");
+  assert.equal(evaluateNiftyC3PaperEntry(signal, withLeg({lastTradeAt: "2026-12-04T13:00:36+05:30"})).reason,
+    "ENTRY_QUOTE_NOT_FRESH");
 });

@@ -39,3 +39,5 @@ Run `node --import tsx scripts/master-v3-receipt-audit.mjs optionpilot-eod-YYYY-
 ## NIFTY afternoon C3 quote evidence
 
 `OPTIONPILOT_NIFTY_C3_RECEIPT_PILOT_DATE=YYYY-MM-DD` captures NIFTY CE receipt and depth evidence for the nearest recorded expiry in 3–7 calendar DTE from 13:00 through the 15:15 IST exit minute. It uses the existing quote fetches and archive kind, with its own `NIFTY_C3` keys so it can coexist with the NIFTY PE pilot. Run the existing audit with `--nifty-c3` after the archive path. Signal and paper-execution evidence require the separate C3 worker and ledger.
+
+C3 frames include the completion timestamp of each index fetch. The audit summarizes the delay from the last selected-expiry quote receipt to NIFTY fetch completion, and from there to the shared snapshot readiness timestamp. Older archives have zero frames with index timing. The 30-second freshness check uses the shared snapshot readiness timestamp. Index fetch completion alone does not establish that every C3 signal input was ready.

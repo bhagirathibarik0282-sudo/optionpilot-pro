@@ -12,6 +12,7 @@ const IST_OFFSET_MS = 19_800_000;
 const MINUTE_MS = 60_000;
 const MAX_STRIKE_DISTANCE = 250;
 const MAX_SPOT_OPTION_PACKET_GAP_MS = 15_000;
+const NIFTY_C3_LEG = { minDte: 3, maxDte: 7, side: "CE", strikeStep: 50 } as const;
 const MASTER_V3_LEGS = {
   NIFTY: { minDte: 4, maxDte: 7, side: "PE", strikeStep: 50 },
   SENSEX: { minDte: 3, maxDte: 8, side: "CE", strikeStep: 100 },
@@ -27,6 +28,7 @@ type Capture = {
   symbol: string;
   legacy: boolean;
   masterV3: boolean;
+  niftyC3: boolean;
   startedAt: string;
   readyAt: string | null;
   spot: { receivedAt: NullableTimestamp; packetAt: NullableTimestamp } | null;
@@ -51,15 +53,16 @@ const key = (expiry: string, strike: number, side: Side) => `${expiry}/${strike}
 
 /** A date, not a persistent on/off switch. Nothing is captured on other sessions. */
 export function startH1ReceiptClockPilot(
-  target: object, symbol: string, startedAt: string, configuredDate: string | undefined, masterV3Date?: string,
+  target: object, symbol: string, startedAt: string, configuredDate: string | undefined, masterV3Date?: string, niftyC3Date = process.env.OPTIONPILOT_NIFTY_C3_RECEIPT_PILOT_DATE,
 ) {
   const ms = stamp(startedAt);
   if (!Number.isFinite(ms)) return;
   const tradeDate = day(ms);
   const legacy = symbol === "NIFTY" && configuredDate?.trim() === tradeDate;
   const masterV3 = (symbol === "NIFTY" || symbol === "SENSEX") && masterV3Date?.trim() === tradeDate;
-  if (!legacy && !masterV3) return;
-  clockEvidence.set(target, { symbol, legacy, masterV3, startedAt, readyAt: null, spot: null, legs: new Map(), masterV3Legs: new Map() });
+  const niftyC3 = symbol === "NIFTY" && niftyC3Date?.trim() === tradeDate;
+  if (!legacy && !masterV3 && !niftyC3) return;
+  clockEvidence.set(target, { symbol, legacy, masterV3, niftyC3, startedAt, readyAt: null, spot: null, legs: new Map(), masterV3Legs: new Map() });
 }
 export function hasH1ReceiptClockPilot(target: object): boolean {
   return clockEvidence.has(target);
@@ -75,7 +78,7 @@ export function captureH1OptionReceipt(
   if (!capture || capture.readyAt) return;
   const contract = key(expiry, strike, side);
   if (capture.legacy) capture.legs.set(contract, evidence);
-  if (capture.masterV3 && expiryBucket) capture.masterV3Legs.set(`${expiryBucket}/${contract}`, evidence);
+  if ((capture.masterV3 || capture.niftyC3) && expiryBucket) capture.masterV3Legs.set(`${expiryBucket}/${contract}`, evidence);
 }
 export function sealH1ReceiptClockPilot(target: object, readyAt: string) {
   const capture = clockEvidence.get(target);
@@ -110,15 +113,19 @@ export function classifyH1ReceiptClock(
   return { status: "SHADOW_TIMING_ELIGIBLE", usableAt: iso(usable) };
 }
 
-export function buildH1ReceiptClockShadow(target: object, market: ShadowMarket, truthVerdict: string, masterV3 = false) {
+export function buildH1ReceiptClockShadow(
+  target: object, market: ShadowMarket, truthVerdict: string, mode: boolean | "NIFTY_C3" = false,
+) {
+  const niftyC3 = mode === "NIFTY_C3";
   const capture = clockEvidence.get(target);
   if (!capture?.readyAt || capture.symbol !== market.symbol ||
-      !(masterV3 ? capture.masterV3 : capture.legacy) || !positive(market.spot) || !positive(market.atmStrike)) return null;
+      !(niftyC3 ? capture.niftyC3 : mode ? capture.masterV3 : capture.legacy) || !positive(market.spot) || !positive(market.atmStrike)) return null;
   const start = stamp(capture.startedAt), ready = stamp(capture.readyAt);
   if (![start, ready].every(Number.isFinite) || ready < start || day(start) !== day(ready)) return null;
   const tradeDate = day(ready);
   const istClock = iso(ready + IST_OFFSET_MS).slice(11, 19);
   if (istClock < "09:15:00" || istClock >= "15:30:00") return null;
+  if (niftyC3 && (istClock < "13:00:00" || istClock >= "15:16:00")) return null;
   const minuteBucket = iso(Math.floor(ready / MINUTE_MS) * MINUTE_MS);
   const expiryByDay = new Map<string, typeof market.expiries>();
   for (const expiry of market.expiries) {
@@ -128,7 +135,7 @@ export function buildH1ReceiptClockShadow(target: object, market: ShadowMarket, 
     expiryByDay.set(expiryDay, [...(expiryByDay.get(expiryDay) ?? []), expiry]);
   }
   const expiryDays = [...expiryByDay].sort(([a], [b]) => a.localeCompare(b));
-  const config = masterV3 ? MASTER_V3_LEGS[market.symbol as keyof typeof MASTER_V3_LEGS] : null;
+  const config = niftyC3 ? NIFTY_C3_LEG : mode ? MASTER_V3_LEGS[market.symbol as keyof typeof MASTER_V3_LEGS] : null;
   const selected = config ? expiryDays.find(([expiry]) => {
     const dte = (Date.parse(expiry) - Date.parse(tradeDate)) / (24 * 60 * MINUTE_MS);
     return dte >= config.minDte && dte <= config.maxDte;
@@ -186,7 +193,8 @@ export function buildH1ReceiptClockShadow(target: object, market: ShadowMarket, 
   });
   return {
     version: config ? MASTER_V3_RECEIPT_CLOCK_SHADOW : H1_RECEIPT_CLOCK_SHADOW,
-    memoryKey: `${market.symbol}/${minuteBucket}`, tradeDate, minuteBucket,
+    memoryKey: `${niftyC3 ? "NIFTY_C3" : market.symbol}/${minuteBucket}`, tradeDate, minuteBucket,
+    ...(niftyC3 ? { variant: "CE_C3_PM_VWAP_CW50" as const } : {}),
     ...(config ? { selectedExpiry: exp.length ? selected?.[0] : null, side: config.side } : {}),
     symbol: market.symbol, snapshotId: market.snapshotId, truthVerdict,
     collectionStartedAt: capture.startedAt, snapshotReadyAt: capture.readyAt,

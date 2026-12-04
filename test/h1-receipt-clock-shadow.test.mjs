@@ -183,6 +183,45 @@ test('Master V3 keeps a valid late-source quote unavailable until the source tim
   assert.equal(masterV3ReceiptLegAt(f, leg.packetAt, expiry, strike, side, 'BUY')?.price, 152);
 });
 
+test('NIFTY C3 captures its own same-day afternoon CE depth alongside NIFTY PE', () => {
+  const from = "2026-12-04T07:30:00.000Z";
+  const receivedAt = "2026-12-04T07:30:05.000Z";
+  const packetAt = "2026-12-04T07:30:04.000Z";
+  const readyAt = "2026-12-04T07:30:08.000Z";
+  const session = "2026-12-04";
+  const strike = 25550;
+  const market = fixture();
+  market.expiries[0].expiry = "Current Expiry";
+  startH1ReceiptClockPilot(market, market.symbol, from, undefined, session, session);
+  captureH1SpotReceipt(market, receivedAt, packetAt);
+  for (const side of ["CE", "PE"]) {
+    captureH1OptionReceipt(market, expiry, strike, side, {
+      receivedAt, packetAt, lastTradeAt: packetAt, bidQty: 65, askQty: 65, lotSize: 65,
+    }, "Current Expiry");
+  }
+  sealH1ReceiptClockPilot(market, readyAt);
+  const ce = buildH1ReceiptClockShadow(market, market, "TRUE", "NIFTY_C3");
+  const pe = buildH1ReceiptClockShadow(market, market, "TRUE", true);
+  assert.equal(ce.variant, "CE_C3_PM_VWAP_CW50");
+  assert.equal(ce.side, "CE");
+  assert.equal(pe.side, "PE");
+  assert.notEqual(ce.memoryKey, pe.memoryKey);
+  assert.equal(masterV3ReceiptLegAt(ce, readyAt, expiry, strike, "CE", "BUY")?.quantity, 65);
+  const audit = auditMasterV3Receipts({
+    tradingDate: session,
+    researchMemories: [pe, ce].map(payload => ({kind: payload.version, payload})),
+  });
+  assert.equal(audit.byIndex.NIFTY.frames, 1);
+  assert.equal(audit.niftyC3.frames, 1);
+  assert.equal(audit.strict30sNiftyC3Evidence, true);
+  for (const [startedAt, date] of [[start, tradeDate], [from, tradeDate]]) {
+    const other = fixture();
+    startH1ReceiptClockPilot(other, other.symbol, startedAt, undefined, undefined, date);
+    sealH1ReceiptClockPilot(other, startedAt);
+    assert.equal(buildH1ReceiptClockShadow(other, other, "TRUE", "NIFTY_C3"), null);
+  }
+});
+
 const source = p => readFileSync(new URL('../' + p, import.meta.url), 'utf8');
 const withStrippedTypes = s => stripTypeScriptTypes(s.replace(/^import[\s\S]*?;\n/gm,'').replace(/^export /gm,''));
 test('real H1 bridge preserves normalized start-time path and writes separately only when piloted', async () => {

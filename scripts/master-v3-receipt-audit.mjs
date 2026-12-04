@@ -14,13 +14,17 @@ export function auditMasterV3Receipts(archive) {
     throw new Error("Expected an OptionPilot EOD archive with tradingDate and researchMemories");
   }
   const byIndex = {};
-  for (const symbol of ["NIFTY", "SENSEX"]) {
+  let niftyC3;
+  for (const lane of ["NIFTY", "SENSEX", "NIFTY_C3"]) {
+    const isC3 = lane === "NIFTY_C3";
+    const symbol = isC3 ? "NIFTY" : lane;
     const counts = { frames: 0, duplicateMinutes: 0, optionMarks: 0, usableAskMarks: 0, usableBidMarks: 0, freshTwoSidedMarks: 0, statusCounts: {} };
     const minutes = new Set();
     for (const record of archive.researchMemories) {
       const frame = record?.payload;
       if (record?.kind !== MASTER_V3_RECEIPT_CLOCK_SHADOW || frame?.version !== record.kind ||
-          frame.symbol !== symbol || frame.tradeDate !== archive.tradingDate ||
+          frame.symbol !== symbol || isC3 !== (frame.variant === "CE_C3_PM_VWAP_CW50") ||
+          frame.tradeDate !== archive.tradingDate ||
           typeof frame.minuteBucket !== "string" || !Array.isArray(frame.options) || !frame.spot) continue;
       if (minutes.has(frame.minuteBucket)) {
         counts.duplicateMinutes++;
@@ -44,7 +48,8 @@ export function auditMasterV3Receipts(archive) {
           .every(timestamp => isFreshAt(timestamp, cutoff))) counts.freshTwoSidedMarks++;
       }
     }
-    byIndex[symbol] = counts;
+    if (isC3) niftyC3 = counts;
+    else byIndex[symbol] = counts;
   }
   return {
     tradingDate: archive.tradingDate,
@@ -53,6 +58,8 @@ export function auditMasterV3Receipts(archive) {
       counts.duplicateMinutes === 0 && counts.usableAskMarks > 0 && counts.usableBidMarks > 0),
     strict30sEvidenceBothIndices: Object.values(byIndex).every(counts =>
       counts.duplicateMinutes === 0 && counts.freshTwoSidedMarks > 0),
+    niftyC3,
+    strict30sNiftyC3Evidence: niftyC3.duplicateMinutes === 0 && niftyC3.freshTwoSidedMarks > 0,
     byIndex,
   };
 }
@@ -62,7 +69,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (!process.argv[2]) throw new Error("Usage: node --import tsx scripts/master-v3-receipt-audit.mjs <EOD archive.json>");
     const result = auditMasterV3Receipts(JSON.parse(readFileSync(process.argv[2], "utf8")));
     console.log(JSON.stringify(result, null, 2));
-    if (!result.strict30sEvidenceBothIndices) process.exitCode = 1;
+    const passed = process.argv[3] === "--nifty-c3" ? result.strict30sNiftyC3Evidence : result.strict30sEvidenceBothIndices;
+    if (!passed) process.exitCode = 1;
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

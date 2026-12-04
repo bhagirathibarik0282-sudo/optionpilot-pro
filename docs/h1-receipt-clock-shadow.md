@@ -35,3 +35,7 @@ historical results based on simulated receipt times or this pilot alone.
 `OPTIONPILOT_MASTER_V3_RECEIPT_PILOT_DATE=YYYY-MM-DD` enables a separate, date-scoped capture for NIFTY PE (4–7 calendar DTE) and SENSEX CE (3–8 calendar DTE). It uses the nearest expiry in each band and up to 11 strikes per index within five strike steps of ATM. The capture uses responses already fetched by the recorder. Its EOD `researchMemories` records have kind `MASTER_V3_RECEIPT_CLOCK_SHADOW_V1` and a per-index, per-ready-minute key.
 
 Run `node --import tsx scripts/master-v3-receipt-audit.mjs optionpilot-eod-YYYY-MM-DD.json` on the pilot archive. This reports eligible one-lot ask and bid marks at recorder snapshot readiness for each index, along with missing or diagnostic records. PostgreSQL `created_at` records the archive row's transaction start. Check future strategy decision timestamps against the fixed contract, quote source time, receipt time and snapshot readiness. The receipt pilot collects these inputs without generating strategy decisions, alerts or orders.
+
+## NIFTY afternoon C3 quote evidence
+
+`OPTIONPILOT_NIFTY_C3_RECEIPT_PILOT_DATE=YYYY-MM-DD` captures NIFTY CE receipt and depth evidence for the nearest recorded expiry in 3–7 calendar DTE from 13:00 through the 15:15 IST exit minute. It uses the existing quote fetches and archive kind, with its own `NIFTY_C3` keys so it can coexist with the NIFTY PE pilot. Run the existing audit with `--nifty-c3` after the archive path. Signal and paper-execution evidence require the separate C3 worker and ledger.

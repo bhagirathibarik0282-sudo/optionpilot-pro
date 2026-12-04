@@ -200,11 +200,19 @@ test('NIFTY C3 captures its own same-day afternoon CE depth alongside NIFTY PE',
       receivedAt, packetAt, lastTradeAt: packetAt, bidQty: 65, askQty: 65, lotSize: 65,
     }, "Current Expiry");
   }
-  sealH1ReceiptClockPilot(market, readyAt);
+  const indexFetchCompletedAt = {
+    NIFTY: "2026-12-04T07:30:06.000Z",
+    BANKNIFTY: "2026-12-04T07:30:07.000Z",
+    SENSEX: readyAt,
+  };
+  sealH1ReceiptClockPilot(market, readyAt, indexFetchCompletedAt);
   const ce = buildH1ReceiptClockShadow(market, market, "TRUE", "NIFTY_C3");
   const pe = buildH1ReceiptClockShadow(market, market, "TRUE", true);
   assert.equal(ce.variant, "CE_C3_PM_VWAP_CW50");
   assert.equal(ce.side, "CE");
+  assert.deepEqual(ce.indexFetchCompletedAt, indexFetchCompletedAt);
+  assert.equal(ce.snapshotReadyAt, readyAt);
+  assert.equal(pe.indexFetchCompletedAt, undefined);
   assert.equal(pe.side, "PE");
   assert.notEqual(ce.memoryKey, pe.memoryKey);
   assert.equal(masterV3ReceiptLegAt(ce, readyAt, expiry, strike, "CE", "BUY")?.quantity, 65);
@@ -214,6 +222,12 @@ test('NIFTY C3 captures its own same-day afternoon CE depth alongside NIFTY PE',
   });
   assert.equal(audit.byIndex.NIFTY.frames, 1);
   assert.equal(audit.niftyC3.frames, 1);
+  assert.deepEqual(audit.niftyC3.indexTiming, {
+    framesWithIndexTiming: 1,
+    framesWithQuoteTiming: 1,
+    lastQuoteReceiptToNiftyCompletion: { minMs: 1000, medianMs: 1000, maxMs: 1000 },
+    niftyCompletionToSnapshotReady: { minMs: 2000, medianMs: 2000, maxMs: 2000 },
+  });
   assert.equal(audit.strict30sNiftyC3Evidence, true);
   for (const [startedAt, date] of [[start, tradeDate], [from, tradeDate]]) {
     const other = fixture();
@@ -225,6 +239,40 @@ test('NIFTY C3 captures its own same-day afternoon CE depth alongside NIFTY PE',
 
 const source = p => readFileSync(new URL('../' + p, import.meta.url), 'utf8');
 const withStrippedTypes = s => stripTypeScriptTypes(s.replace(/^import[\s\S]*?;\n/gm,'').replace(/^export /gm,''));
+test('market refresh records each index completion before sealing the shared snapshot', async () => {
+  const server = source('server.ts');
+  const start = server.indexOf('const sharedResults = await marketRefreshSingleFlight.run(');
+  const end = server.indexOf('console.log(`[LATENCY][MARKET_REFRESH_UPSTREAM]', start);
+  assert.ok(start >= 0 && end > start);
+  const pending = new Map();
+  const sealed = [];
+  const baseMs = Date.parse('2026-12-04T07:30:00Z');
+  let now = baseMs;
+  const c = vm.createContext({
+    Date: class extends Date { constructor() { super(now); } },
+    marketRefreshSingleFlight: { run: (_, collect) => collect() },
+    marketAuthorityKey: () => 'test', MARKET_REFRESH_REUSE_MS: 1000,
+    session: { accessToken: 'test' },
+    fetchIndexData: (_, symbol) => new Promise(resolve => pending.set(symbol, resolve)),
+    sealH1ReceiptClockPilot: (market, readyAt, times) => sealed.push({ market, readyAt, ...times }),
+  });
+  const result = vm.runInContext(withStrippedTypes(`(async () => {
+    ${server.slice(start, end)}
+    return sharedResults;
+  })()`), c);
+  for (const [symbol, delay] of [['NIFTY', 1000], ['SENSEX', 2000], ['BANKNIFTY', 4000]]) {
+    now = baseMs + delay;
+    pending.get(symbol)(symbol);
+    await new Promise(setImmediate);
+  }
+  assert.deepEqual(Array.from(await result), ['NIFTY', 'BANKNIFTY', 'SENSEX']);
+  assert.equal(sealed.length, 3);
+  assert.deepEqual(sealed[0], {
+    market: 'NIFTY', readyAt: '2026-12-04T07:30:04.000Z', NIFTY: '2026-12-04T07:30:01.000Z',
+    BANKNIFTY: '2026-12-04T07:30:04.000Z', SENSEX: '2026-12-04T07:30:02.000Z',
+  });
+});
+
 test('real H1 bridge preserves normalized start-time path and writes separately only when piloted', async () => {
   const live = [], shadow = [];
   const c = vm.createContext({ console, buildH1ReceiptClockShadow,

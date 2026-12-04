@@ -7074,14 +7074,16 @@ async function refreshMarketSnapshot(
     const sharedResults = await marketRefreshSingleFlight.run(
       marketAuthorityKey(session.accessToken),
       async () => {
-        const collected = await Promise.all([
-          fetchIndexData(session.accessToken, "NIFTY"),
-          fetchIndexData(session.accessToken, "BANKNIFTY"),
-          fetchIndexData(session.accessToken, "SENSEX"),
-        ]);
+        const symbols = ["NIFTY", "BANKNIFTY", "SENSEX"] as const;
+        const results = await Promise.all(symbols.map(async symbol => {
+          const market = await fetchIndexData(session.accessToken, symbol);
+          return { market, completedAt: new Date().toISOString() };
+        }));
         const readyAt = new Date().toISOString();
-        for (const market of collected) sealH1ReceiptClockPilot(market, readyAt);
-        return collected;
+        const [{ completedAt: NIFTY }, { completedAt: BANKNIFTY }, { completedAt: SENSEX }] = results;
+        const indexFetchCompletedAt = { NIFTY, BANKNIFTY, SENSEX };
+        for (const { market } of results) sealH1ReceiptClockPilot(market, readyAt, indexFetchCompletedAt);
+        return results.map(({ market }) => market);
       },
       MARKET_REFRESH_REUSE_MS,
     );

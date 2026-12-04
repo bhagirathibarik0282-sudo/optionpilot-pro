@@ -20,6 +20,7 @@ const MASTER_V3_LEGS = {
 
 type Side = "CE" | "PE";
 type NullableTimestamp = string | null;
+type IndexFetchCompletedAt = Readonly<Record<"NIFTY" | "BANKNIFTY" | "SENSEX", string>>;
 type Evidence = {
   receivedAt: NullableTimestamp; packetAt: NullableTimestamp; lastTradeAt: NullableTimestamp;
   bidQty?: number | null; askQty?: number | null; lotSize?: number | null;
@@ -31,6 +32,7 @@ type Capture = {
   niftyC3: boolean;
   startedAt: string;
   readyAt: string | null;
+  indexFetchCompletedAt?: IndexFetchCompletedAt;
   spot: { receivedAt: NullableTimestamp; packetAt: NullableTimestamp } | null;
   legs: Map<string, Evidence>;
   masterV3Legs: Map<string, Evidence>;
@@ -80,9 +82,13 @@ export function captureH1OptionReceipt(
   if (capture.legacy) capture.legs.set(contract, evidence);
   if ((capture.masterV3 || capture.niftyC3) && expiryBucket) capture.masterV3Legs.set(`${expiryBucket}/${contract}`, evidence);
 }
-export function sealH1ReceiptClockPilot(target: object, readyAt: string) {
+export function sealH1ReceiptClockPilot(target: object, readyAt: string, indexFetchCompletedAt?: IndexFetchCompletedAt) {
   const capture = clockEvidence.get(target);
-  if (capture && !capture.readyAt) capture.readyAt = readyAt;
+  if (!capture || capture.readyAt) return;
+  capture.readyAt = readyAt;
+  if (capture.niftyC3 && indexFetchCompletedAt) {
+    capture.indexFetchCompletedAt = { ...indexFetchCompletedAt };
+  }
 }
 /** structuredClone deliberately does not copy the private sidecar. */
 export function linkH1ReceiptClockPilot(from: object, to: object) {
@@ -195,6 +201,7 @@ export function buildH1ReceiptClockShadow(
     version: config ? MASTER_V3_RECEIPT_CLOCK_SHADOW : H1_RECEIPT_CLOCK_SHADOW,
     memoryKey: `${niftyC3 ? "NIFTY_C3" : market.symbol}/${minuteBucket}`, tradeDate, minuteBucket,
     ...(niftyC3 ? { variant: "CE_C3_PM_VWAP_CW50" as const } : {}),
+    ...(niftyC3 && capture.indexFetchCompletedAt ? { indexFetchCompletedAt: capture.indexFetchCompletedAt } : {}),
     ...(config ? { selectedExpiry: exp.length ? selected?.[0] : null, side: config.side } : {}),
     symbol: market.symbol, snapshotId: market.snapshotId, truthVerdict,
     collectionStartedAt: capture.startedAt, snapshotReadyAt: capture.readyAt,

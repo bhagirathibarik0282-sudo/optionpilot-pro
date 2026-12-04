@@ -9,6 +9,14 @@ function isFreshAt(timestamp, cutoff) {
   return age >= 0 && age <= MASTER_V3_MAX_QUOTE_AGE_MS;
 }
 
+function timingSummary(samples) {
+  if (!samples.length) return null;
+  const sorted = samples.toSorted((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  const medianMs = sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+  return { minMs: sorted[0], medianMs, maxMs: sorted.at(-1) };
+}
+
 export function auditMasterV3Receipts(archive) {
   if (!Array.isArray(archive?.researchMemories) || !/^\d{4}-\d{2}-\d{2}$/.test(archive.tradingDate ?? "")) {
     throw new Error("Expected an OptionPilot EOD archive with tradingDate and researchMemories");
@@ -19,6 +27,8 @@ export function auditMasterV3Receipts(archive) {
     const isC3 = lane === "NIFTY_C3";
     const symbol = isC3 ? "NIFTY" : lane;
     const counts = { frames: 0, duplicateMinutes: 0, optionMarks: 0, usableAskMarks: 0, usableBidMarks: 0, freshTwoSidedMarks: 0, statusCounts: {} };
+    const quoteToNiftyCompletion = [];
+    const niftyCompletionToReady = [];
     const minutes = new Set();
     for (const record of archive.researchMemories) {
       const frame = record?.payload;
@@ -32,6 +42,18 @@ export function auditMasterV3Receipts(archive) {
       }
       minutes.add(frame.minuteBucket);
       counts.frames++;
+      const cutoff = Date.parse(frame.snapshotReadyAt);
+      if (isC3 && frame.indexFetchCompletedAt) {
+        const start = Date.parse(frame.collectionStartedAt);
+        const completed = Date.parse(frame.indexFetchCompletedAt.NIFTY);
+        const slowestIndex = Math.max(completed, Date.parse(frame.indexFetchCompletedAt.BANKNIFTY),
+          Date.parse(frame.indexFetchCompletedAt.SENSEX));
+        if (completed >= start && slowestIndex <= cutoff) {
+          niftyCompletionToReady.push(cutoff - completed);
+          const receipts = frame.options.map(leg => Date.parse(leg.receivedAt)).filter(at => at >= start && at <= completed);
+          if (receipts.length) quoteToNiftyCompletion.push(completed - Math.max(...receipts));
+        }
+      }
       for (const leg of frame.options) {
         counts.optionMarks++;
         const status = leg.status || "MISSING_STATUS";
@@ -43,13 +65,21 @@ export function auditMasterV3Receipts(archive) {
         const bid = available("SELL");
         if (ask) counts.usableAskMarks++;
         if (bid) counts.usableBidMarks++;
-        const cutoff = Date.parse(frame.snapshotReadyAt);
         if (ask && bid && [frame.spot.packetAt, leg.packetAt, leg.lastTradeAt]
           .every(timestamp => isFreshAt(timestamp, cutoff))) counts.freshTwoSidedMarks++;
       }
     }
-    if (isC3) niftyC3 = counts;
-    else byIndex[symbol] = counts;
+    if (isC3) {
+      niftyC3 = {
+        ...counts,
+        indexTiming: {
+          framesWithIndexTiming: niftyCompletionToReady.length,
+          framesWithQuoteTiming: quoteToNiftyCompletion.length,
+          lastQuoteReceiptToNiftyCompletion: timingSummary(quoteToNiftyCompletion),
+          niftyCompletionToSnapshotReady: timingSummary(niftyCompletionToReady),
+        },
+      };
+    } else byIndex[symbol] = counts;
   }
   return {
     tradingDate: archive.tradingDate,

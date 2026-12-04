@@ -1,5 +1,6 @@
 """OptionPilot Pro — Clean Master V3 FINAL Railway Worker (v2: 8:50 AM 1-Tap Login + Auto Lot + Crash Recovery + 3:20 PM EOD)."""
 
+import logging
 import threading
 import time
 from datetime import date, datetime
@@ -23,20 +24,50 @@ from db import (
 )
 from strategy import Causal5mEngine, CleanMasterV3Engine
 
-app = FastAPI(title="OptionPilot Clean Master V3 Worker (v2 FINAL)")
+app = FastAPI(title="OptionPilot Clean Master V3 Worker (v2 FINAL)", telemetry={"logs": False})
+logger = logging.getLogger("uvicorn.error")
 
 
-def tg_send(msg: str) -> None:
-    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
-        return
+def telegram_call(method: str, params: dict[str, Any], timeout: int) -> tuple[Any, str | None]:
     try:
-        requests.post(
-            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
-            json={"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "HTML", "disable_web_page_preview": True},
-            timeout=8,
+        response = requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}",
+            json=params, timeout=timeout,
         )
-    except Exception:
-        pass
+    except requests.RequestException as exc:
+        return None, type(exc).__name__
+    try:
+        payload = response.json()
+    except ValueError:
+        return None, f"HTTP_{response.status_code}_INVALID_JSON"
+    if not isinstance(payload, dict):
+        return None, f"HTTP_{response.status_code}_INVALID_RESPONSE"
+    if response.ok and payload.get("ok") is True:
+        return payload.get("result"), None
+    code = payload.get("error_code")
+    if not isinstance(code, int):
+        code = response.status_code
+    if code == 409:
+        description = str(payload.get("description", "")).lower()
+        if "webhook" in description:
+            return None, "409_WEBHOOK_ACTIVE"
+        if "other getupdates" in description:
+            return None, "409_OTHER_POLLER"
+    return None, f"API_{code}"
+
+
+def tg_send(msg: str) -> bool:
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        return False
+    _, error = telegram_call(
+        "sendMessage",
+        {"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "HTML", "disable_web_page_preview": True},
+        timeout=8,
+    )
+    if error:
+        logger.warning("Telegram sendMessage failed: %s", error)
+        return False
+    return True
 
 
 def kite_login_url() -> str:
@@ -282,30 +313,59 @@ rt = WorkerRuntime()
 
 
 def telegram_poll_loop() -> None:
-    if not TELEGRAM_BOT_TOKEN:
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        logger.warning("Telegram polling disabled: token configured=%s chat ID configured=%s",
+                       bool(TELEGRAM_BOT_TOKEN), bool(TELEGRAM_CHAT_ID))
         return
+    webhook, webhook_error = telegram_call("getWebhookInfo", {}, timeout=8)
+    if isinstance(webhook, dict):
+        logger.info("Telegram webhook active=%s", bool(webhook.get("url")))
+    else:
+        logger.warning("Telegram getWebhookInfo failed: %s", webhook_error or "INVALID_RESULT")
+    chat, chat_error = telegram_call("getChat", {"chat_id": TELEGRAM_CHAT_ID}, timeout=8)
+    if isinstance(chat, dict):
+        logger.info("Telegram configured chat reachable=%s", str(chat.get("id", "")) == TELEGRAM_CHAT_ID)
+    else:
+        logger.warning("Telegram getChat failed: %s", chat_error or "INVALID_RESULT")
     offset = 0
+    previous_error = None
+    polling_ready = False
     while True:
         try:
-            r = requests.get(
-                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates",
-                params={"timeout": 25, "offset": offset},
+            updates, error = telegram_call(
+                "getUpdates", {"timeout": 25, "offset": offset, "allowed_updates": ["message"]},
                 timeout=30,
-            ).json()
-            for u in r.get("result", []):
+            )
+            if error or not isinstance(updates, list):
+                issue = error or "INVALID_RESULT"
+                if issue != previous_error:
+                    logger.warning("Telegram getUpdates failed: %s", issue)
+                previous_error = issue
+                time.sleep(30 if issue == "API_429" else 3)
+                continue
+            if not polling_ready or previous_error:
+                logger.info("Telegram getUpdates ready")
+                polling_ready = True
+                previous_error = None
+            for u in updates:
                 offset = u["update_id"] + 1
                 msg = u.get("message") or {}
-                if str(msg.get("chat", {}).get("id", "")) != str(TELEGRAM_CHAT_ID):
-                    continue
                 txt = (msg.get("text") or "").strip()
+                chat_matches = str(msg.get("chat", {}).get("id", "")) == TELEGRAM_CHAT_ID
                 if txt.startswith("/status"):
-                    tg_send(
+                    logger.info("Telegram /status received: chat_match=%s", chat_matches)
+                if not chat_matches:
+                    continue
+                if txt.startswith("/status"):
+                    sent = tg_send(
                         f"📊 <b>Clean Master V3 Status (v2)</b>\nMode: <b>{EXECUTION_MODE}</b> | Connected: {rt.connected}\n"
                         f"Paused: {rt.engine.paused} | Killed: {rt.engine.killed} | Day Core PnL: ₹{rt.engine.daily_core_pnl:+,.1f}\n"
                         f"Core Open: {rt.engine.core_pos['leg'] if rt.engine.core_pos else 'None'} | "
                         f"Shadow Open: {rt.engine.shadow_pos['leg'] if rt.engine.shadow_pos else 'None'}\n"
                         f"Last Tick: {rt.last_tick_ist} IST"
                     )
+                    if sent:
+                        logger.info("Telegram /status reply accepted")
                 elif txt.startswith("/login"):
                     tg_send(f"🔑 Tap to login to Kite:\n{kite_login_url()}")
                 elif txt.startswith("/eod"):
@@ -335,7 +395,8 @@ def telegram_poll_loop() -> None:
                         tg_send(f"🔑 Token updated! {res}")
                     except Exception as e:
                         tg_send(f"❌ Token error: {e}")
-        except Exception:
+        except Exception as exc:
+            logger.warning("Telegram polling loop failed: %s", type(exc).__name__)
             time.sleep(3)
 
 

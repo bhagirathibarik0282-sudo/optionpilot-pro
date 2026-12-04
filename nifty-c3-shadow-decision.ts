@@ -1,3 +1,6 @@
+import { masterV3ReceiptLegAt } from "./h1-receipt-clock-shadow.js";
+import type { buildH1ReceiptClockShadow } from "./h1-receipt-clock-shadow.js";
+
 const IST_OFFSET_MS = 19_800_000;
 const DAY_MS = 86_400_000;
 
@@ -111,5 +114,61 @@ export function evaluateNiftyC3Signal(input: C3Input) {
     expiry: input.expiry,
     strike: atmStrike,
     side: "CE" as const,
+  };
+}
+
+type C3Signal = Extract<ReturnType<typeof evaluateNiftyC3Signal>, { decision: "SIGNAL" }>;
+type ReceiptFrame = NonNullable<ReturnType<typeof buildH1ReceiptClockShadow>>;
+
+/** Evaluate only the immediately following recorder frame. A skip consumes the
+ * signal; callers must not search later frames for a more favorable quote.
+ */
+export function evaluateNiftyC3PaperEntry(signal: C3Signal, frame: ReceiptFrame) {
+  const observed = timestamp(signal.observedAt);
+  const signalReady = timestamp(signal.readyAt);
+  const started = timestamp(frame.collectionStartedAt);
+  const ready = timestamp(frame.snapshotReadyAt);
+  if (![observed, signalReady, started, ready].every(Number.isFinite) || signalReady < observed ||
+      frame.snapshotId === signal.snapshotId || started < signalReady || started <= observed ||
+      ready < started || started - observed > 180_000) return skip("ENTRY_SNAPSHOT_UNAVAILABLE");
+
+  const entryClock = new Date(ready + IST_OFFSET_MS).toISOString();
+  if (entryClock.slice(0, 10) !== frame.tradeDate || entryClock.slice(11, 16) >= "15:10") {
+    return skip("ENTRY_AFTER_CUTOFF");
+  }
+  if (frame.variant !== "CE_C3_PM_VWAP_CW50" || frame.symbol !== "NIFTY" ||
+      frame.selectedExpiry !== signal.expiry || frame.side !== signal.side) {
+    return skip("ENTRY_CONTRACT_MISMATCH");
+  }
+
+  const matches = frame.options.filter(leg => leg.expiry === signal.expiry &&
+    leg.strike === signal.strike && leg.side === signal.side);
+  if (matches.length !== 1) return skip("ENTRY_CONTRACT_MISMATCH");
+  const [leg] = matches;
+  const quoteTimes = [frame.spot.packetAt, leg.packetAt, leg.lastTradeAt];
+  if (!quoteTimes.every(at => {
+    const age = at === null ? NaN : ready - timestamp(at ?? "");
+    return age >= 0 && age <= 30_000;
+  })) return skip("ENTRY_QUOTE_NOT_FRESH");
+
+  const ask = masterV3ReceiptLegAt(frame, frame.snapshotReadyAt, signal.expiry, signal.strike, signal.side, "BUY");
+  if (!ask || leg.bid === null || leg.ltp === null || !positive(leg.ltp)) {
+    return skip("ENTRY_ONE_LOT_ASK_UNAVAILABLE");
+  }
+  if ((ask.price - leg.bid) / leg.ltp * 100 > 0.40) return skip("ENTRY_SPREAD_OVER_LIMIT");
+
+  return {
+    decision: "PAPER_ENTRY_ELIGIBLE" as const,
+    signalSnapshotId: signal.snapshotId,
+    entrySnapshotId: frame.snapshotId,
+    expiry: signal.expiry,
+    strike: signal.strike,
+    side: signal.side,
+    observedAt: frame.snapshotReadyAt,
+    sourceAt: ask.packetAt,
+    receivedAt: ask.receivedAt,
+    entryAsk: ask.price,
+    displayedAskQuantity: ask.quantity,
+    paperQuantity: ask.lotSize,
   };
 }

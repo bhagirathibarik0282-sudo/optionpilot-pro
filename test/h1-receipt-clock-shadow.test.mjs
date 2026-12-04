@@ -127,11 +127,11 @@ test('Master V3 capture is date-gated per index and uses the exact eligible expi
     assert.equal(f.selectedExpiry, expiry);
     assert.equal(f.options.length, 1);
     assert.equal(f.options[0].side, side);
-    assert.equal(masterV3ReceiptLegAt(f, persisted, persisted, expiry, strike, side, 'BUY')?.price, 152);
-    assert.equal(masterV3ReceiptLegAt(f, persisted, persisted, expiry, strike, side, 'SELL')?.quantity, lotSize);
-    assert.equal(masterV3ReceiptLegAt(f, persisted, ready, expiry, strike, side, 'BUY'), null);
-    assert.equal(masterV3ReceiptLegAt(f, persisted, persisted, expiry, strike + 50, side, 'BUY'), null);
-    assert.equal(masterV3ReceiptLegAt(f, persisted, persisted, expiry, strike, side === 'CE' ? 'PE' : 'CE', 'BUY'), null);
+    assert.equal(masterV3ReceiptLegAt(f, ready, expiry, strike, side, 'BUY')?.price, 152);
+    assert.equal(masterV3ReceiptLegAt(f, ready, expiry, strike, side, 'SELL')?.quantity, lotSize);
+    assert.equal(masterV3ReceiptLegAt(f, "2026-12-03T06:33:18.399Z", expiry, strike, side, 'BUY'), null);
+    assert.equal(masterV3ReceiptLegAt(f, ready, expiry, strike + 50, side, 'BUY'), null);
+    assert.equal(masterV3ReceiptLegAt(f, ready, expiry, strike, side === 'CE' ? 'PE' : 'CE', 'BUY'), null);
   }
   for (const { m } of [masterFixture('BANKNIFTY'), masterFixture('NIFTY', { pilotDate: '2026-12-02' })]) {
     assert.equal(hasH1ReceiptClockPilot(m), false);
@@ -142,15 +142,15 @@ test('Master V3 capture is date-gated per index and uses the exact eligible expi
 test('Master V3 refuses insufficient entry depth, missing eligible expiry and unverified spot-option alignment', () => {
   const { m, side, strike } = masterFixture('SENSEX', { depth: 19 });
   const f = buildH1ReceiptClockShadow(m, m, 'TRUE', true);
-  assert.equal(masterV3ReceiptLegAt(f, persisted, persisted, expiry, strike, side, 'BUY'), null);
-  assert.equal(masterV3ReceiptLegAt(f, persisted, persisted, expiry, strike, side, 'SELL')?.price, 150);
+  assert.equal(masterV3ReceiptLegAt(f, ready, expiry, strike, side, 'BUY'), null);
+  assert.equal(masterV3ReceiptLegAt(f, ready, expiry, strike, side, 'SELL')?.price, 150);
   f.spot.packetAt = "2026-12-03T06:32:32.999Z";
-  assert.equal(masterV3ReceiptLegAt(f, persisted, persisted, expiry, strike, side, 'SELL'), null);
+  assert.equal(masterV3ReceiptLegAt(f, ready, expiry, strike, side, 'SELL'), null);
   m.expiries = m.expiries.slice(0, 1);
   assert.equal(buildH1ReceiptClockShadow(m, m, 'TRUE', true).selectedExpiry, null);
 });
 
-test('the Master V3 EOD audit requires stored and usable one-lot quotes on both indices', () => {
+test('the Master V3 EOD audit uses recorder timing on both indices even when the row timestamp differs', () => {
   const researchMemories = ['NIFTY', 'SENSEX'].map(symbol => {
     const { m } = masterFixture(symbol);
     const payload = buildH1ReceiptClockShadow(m, m, 'TRUE', true);
@@ -161,9 +161,26 @@ test('the Master V3 EOD audit requires stored and usable one-lot quotes on both 
   assert.equal(auditMasterV3Receipts({ ...archive, researchMemories: researchMemories.slice(0, 1) }).quoteEvidenceBothIndices, false);
   assert.equal(auditMasterV3Receipts({ ...archive, researchMemories: [...researchMemories, researchMemories[1]] }).byIndex.SENSEX.duplicateMinutes, 1);
   researchMemories[1].created_at = "2026-12-03T06:32:32.999Z";
+  assert.equal(auditMasterV3Receipts(archive).quoteEvidenceBothIndices, true);
+  researchMemories[1].payload.options[0].receivedAt = "2026-12-03T06:32:32.000Z";
   const result = auditMasterV3Receipts(archive);
+  assert.equal(result.cutoff, "RECORDER_SNAPSHOT_READY_TIME");
   assert.equal(result.quoteEvidenceBothIndices, false);
   assert.equal(result.byIndex.SENSEX.usableAskMarks, 0);
+});
+
+test('Master V3 keeps a valid late-source quote unavailable until the source time', () => {
+  const { m, side, strike } = masterFixture('SENSEX');
+  const f = buildH1ReceiptClockShadow(m, m, 'TRUE', true);
+  const leg = f.options[0];
+  leg.packetAt = "2026-12-03T06:33:20.000Z";
+  leg.lastTradeAt = "2026-12-03T06:33:19.000Z";
+  leg.receivedAt = "2026-12-03T06:33:18.000Z";
+  leg.usableAt = leg.packetAt;
+  f.spot.packetAt = "2026-12-03T06:33:05.000Z";
+  f.spot.receivedAt = "2026-12-03T06:33:06.000Z";
+  assert.equal(masterV3ReceiptLegAt(f, ready, expiry, strike, side, 'BUY'), null);
+  assert.equal(masterV3ReceiptLegAt(f, leg.packetAt, expiry, strike, side, 'BUY')?.price, 152);
 });
 
 const source = p => readFileSync(new URL('../' + p, import.meta.url), 'utf8');

@@ -195,32 +195,37 @@ export function buildH1ReceiptClockShadow(target: object, market: ShadowMarket, 
   };
 }
 
-/** One exact paper-fill mark as of a recorded decision time. */
+/** One exact paper-fill mark available to the recorder by the supplied cutoff. */
 export function masterV3ReceiptLegAt(
   frame: NonNullable<ReturnType<typeof buildH1ReceiptClockShadow>>,
-  persistedAt: string, decisionAt: string, expiry: string, strike: number, side: Side, action: "BUY" | "SELL",
+  cutoffAt: string, expiry: string, strike: number, side: Side, action: "BUY" | "SELL",
 ) {
-  const decision = stamp(decisionAt), persisted = stamp(persistedAt), ready = stamp(frame.snapshotReadyAt);
+  const cutoff = stamp(cutoffAt), start = stamp(frame.collectionStartedAt), ready = stamp(frame.snapshotReadyAt);
   const spot = stamp(frame.spot.packetAt ?? null);
+  const spotReceipt = stamp(frame.spot.receivedAt ?? null);
   if (frame.version !== MASTER_V3_RECEIPT_CLOCK_SHADOW || frame.truthVerdict !== "TRUE" ||
       frame.side !== side || frame.selectedExpiry !== expiry ||
-      ![decision, persisted, ready, spot].every(Number.isFinite) ||
-      !frame.spot.clockVerified || persisted < ready || decision < persisted ||
-      day(decision) !== frame.tradeDate || spot > decision || decision - spot > H1_RECEIPT_CLOCK_MAX_LAG_MS) return null;
+      ![cutoff, start, ready, spot, spotReceipt].every(Number.isFinite) ||
+      !frame.spot.clockVerified || cutoff < ready || spotReceipt < start || spotReceipt > ready ||
+      day(cutoff) !== frame.tradeDate || day(spot) !== frame.tradeDate ||
+      spot > ready || spot > spotReceipt + H1_RECEIPT_CLOCK_MAX_SKEW_MS ||
+      cutoff - spot > H1_RECEIPT_CLOCK_MAX_LAG_MS) return null;
   const legs = frame.options.filter(leg => leg.expiry === expiry && leg.strike === strike && leg.side === side);
   if (legs.length !== 1) return null;
   const [leg] = legs;
-  const receipt = stamp(leg.receivedAt), packet = stamp(leg.packetAt), trade = stamp(leg.lastTradeAt), usable = stamp(leg.usableAt);
+  const verified = classifyH1ReceiptClock(frame.collectionStartedAt, frame.snapshotReadyAt, leg, leg.legacy);
+  const packet = stamp(leg.packetAt), trade = stamp(leg.lastTradeAt);
   const price = action === "BUY" ? leg.ask : leg.bid;
   const quantity = action === "BUY" ? leg.askQty : leg.bidQty;
   const lotSize = leg.lotSize;
-  if (leg.status !== "SHADOW_TIMING_ELIGIBLE" || ![receipt, packet, trade, usable].every(Number.isFinite) ||
-      receipt > ready || usable > decision || Math.max(packet, trade) > decision ||
+  if (leg.status !== "SHADOW_TIMING_ELIGIBLE" || verified.status !== leg.status ||
+      verified.usableAt !== leg.usableAt || stamp(verified.usableAt) > cutoff ||
       Math.abs(packet - spot) > MAX_SPOT_OPTION_PACKET_GAP_MS ||
-      decision - Math.min(packet, trade) > H1_RECEIPT_CLOCK_MAX_LAG_MS ||
+      cutoff - Math.min(packet, trade) > H1_RECEIPT_CLOCK_MAX_LAG_MS ||
+      leg.bid == null || leg.ask == null || !positive(leg.bid) || !positive(leg.ask) || leg.ask < leg.bid ||
       price == null || !positive(price) || quantity == null || lotSize == null ||
       !Number.isSafeInteger(quantity) || !Number.isSafeInteger(lotSize) || lotSize <= 0 || quantity < lotSize) return null;
-  return { price, quantity, lotSize, packetAt: leg.packetAt, receivedAt: leg.receivedAt, decisionAt, persistedAt };
+  return { price, quantity, lotSize, packetAt: leg.packetAt, receivedAt: leg.receivedAt, cutoffAt };
 }
 
 /**

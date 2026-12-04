@@ -26,7 +26,7 @@ export function auditMasterV3Receipts(archive) {
         const status = leg.status || "MISSING_STATUS";
         counts.statusCounts[status] = (counts.statusCounts[status] ?? 0) + 1;
         const available = action => masterV3ReceiptLegAt(
-          frame, record.created_at, record.created_at, leg.expiry, leg.strike, leg.side, action,
+          frame, frame.snapshotReadyAt, leg.expiry, leg.strike, leg.side, action,
         );
         if (available("BUY")) counts.usableAskMarks++;
         if (available("SELL")) counts.usableBidMarks++;
@@ -36,7 +36,7 @@ export function auditMasterV3Receipts(archive) {
   }
   return {
     tradingDate: archive.tradingDate,
-    cutoff: "ARCHIVE_PERSISTENCE_TIME",
+    cutoff: "RECORDER_SNAPSHOT_READY_TIME",
     quoteEvidenceBothIndices: Object.values(byIndex).every(counts =>
       counts.duplicateMinutes === 0 && counts.usableAskMarks > 0 && counts.usableBidMarks > 0),
     byIndex,

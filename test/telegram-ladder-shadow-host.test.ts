@@ -7,6 +7,7 @@ import {participationMinute} from '../participation-minute-recorder.js';
 import {runInNewContext} from 'node:vm';
 import {transformSync} from 'esbuild';
 import {premiumRecordStatus,sourceQuoteAgeSeconds} from '../h1-premium-record-quality.js';
+import {recordedNearFuturesVwap} from '../futures-vwap-acceptance.js';
 const open=Date.parse('2026-10-29T09:15:00+05:30');
 test('shadow binding is off by default and cannot read or send when disabled',async()=>{
   let reads=0;const host=createLadderShadowHost({enabled:()=>false,read:async()=>{reads++;throw Error('unexpected');},log:()=>{throw Error('unexpected');}});
@@ -44,7 +45,10 @@ test('captured NIFTY archive and participation can pass through the bound shadow
   const snake=(row:any)=>Object.fromEntries(Object.entries(row).map(([key,value])=>[key.replace(/[A-Z]/g,c=>'_'+c.toLowerCase()),value]));
   const recorderSource=readFileSync(new URL('../h1-recorder-adapter.ts',import.meta.url),'utf8').replace(/^import[\s\S]*?;\n/gm,'').replace(/^export /gm,'');
   const writer=runInNewContext(transformSync(recorderSource,{loader:'ts'}).code+';({recordH1Snapshot})',{
-    console,premiumRecordStatus,sourceQuoteAgeSeconds,openingGapPercent:()=>null,dbInsert:async()=>{},
+    console,premiumRecordStatus,sourceQuoteAgeSeconds,recordedNearFuturesVwap,openingGapPercent:()=>null,
+    dbInsert:async(kind:string,payload:{error?:string})=>{
+      if(kind==='H1_RECORDER_ERROR')assert.fail(payload.error ?? kind);
+    },
     dbUpsertMarketSnapshot1m:async(row:any)=>normalized.market.push({...snake(row),truth_verdict:'TRUE'}),
     dbUpsertOptionSnapshot1m:async(row:any)=>normalized.options.push({...snake(row),truth_verdict:'TRUE'}),
     dbUpsertChainState1m:async(row:any)=>normalized.chain.push({...snake(row),truth_verdict:'TRUE'}),

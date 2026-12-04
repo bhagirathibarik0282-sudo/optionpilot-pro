@@ -1,0 +1,411 @@
+"""OptionPilot Pro — Clean Master V3 FINAL Railway Worker (v2: 8:50 AM 1-Tap Login + Auto Lot + Crash Recovery + 3:20 PM EOD)."""
+
+import threading
+import time
+from datetime import date, datetime
+from typing import Any
+
+import requests
+from fastapi import FastAPI, Query
+from fastapi.responses import HTMLResponse, RedirectResponse
+from kiteconnect import KiteConnect, KiteTicker
+
+from config import (
+    BFO_LIMIT_BUFFER_PCT, EOD_SUMMARY_HM, EXECUTION_MODE, IST, KITE_API_KEY,
+    KITE_API_SECRET, KITE_ACCESS_TOKEN, MAX_DAILY_LOSS_INR, MORNING_LOGIN_REMINDER_HM,
+    NIFTY_DTE_RANGE, NIFTY_HW_WEIGHTS, NIFTY_LOT_SIZE_OVERRIDE, PUBLIC_BASE_URL,
+    SECTOR_INDICES, SENSEX_DTE_RANGE, SENSEX_HW_WEIGHTS, SENSEX_LOT_SIZE_OVERRIDE,
+    TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID,
+)
+from db import (
+    get_trades_by_date, init_db, load_json_state, load_kv, save_json_state,
+    save_kv, save_trade,
+)
+from strategy import Causal5mEngine, CleanMasterV3Engine
+
+app = FastAPI(title="OptionPilot Clean Master V3 Worker (v2 FINAL)")
+
+
+def tg_send(msg: str) -> None:
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        return
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": msg, "parse_mode": "HTML", "disable_web_page_preview": True},
+            timeout=8,
+        )
+    except Exception:
+        pass
+
+
+def kite_login_url() -> str:
+    return f"https://kite.zerodha.com/connect/login?v=3&api_key={KITE_API_KEY}" if KITE_API_KEY else ""
+
+
+class WorkerRuntime:
+    def __init__(self) -> None:
+        self.today = datetime.now(IST).strftime("%Y-%m-%d")
+        self.engine = CleanMasterV3Engine(self.today)
+        self.kite: KiteConnect | None = None
+        self.kws: KiteTicker | None = None
+        self.causal: Causal5mEngine | None = None
+        self.connected = False
+        self.last_tick_ist = "NEVER"
+        self.reminder_sent_date = ""
+        self.eod_sent_date = ""
+        self.token_to_meta: dict[int, dict[str, Any]] = {}
+        self.latest_spot: dict[str, float] = {}
+        self.latest_quotes: dict[str, dict[tuple[float, str], dict[str, Any]]] = {"NIFTY": {}, "SENSEX": {}}
+        self.active_expiry: dict[str, tuple[str, int]] = {}
+        self.tradingsymbol_map: dict[tuple[str, float, str], tuple[str, str]] = {}
+
+    def persist_engine_state(self) -> None:
+        save_json_state("engine_state", self.engine.export_state())
+
+    def boot_kite(self, access_token: str) -> str:
+        if not KITE_API_KEY:
+            return "KITE_API_KEY missing in Railway Variables."
+        self.kite = KiteConnect(api_key=KITE_API_KEY)
+        self.kite.set_access_token(access_token)
+        profile = self.kite.profile()
+
+        hw_syms = sorted(set(NIFTY_HW_WEIGHTS) | set(SENSEX_HW_WEIGHTS))
+        ohlc_keys = [f"NSE:{s}" for s in hw_syms + SECTOR_INDICES] + ["NSE:NIFTY 50", "BSE:SENSEX"]
+        ohlc_data = self.kite.ohlc(ohlc_keys)
+        pdc_map = {k.split(":", 1)[1]: float(v["ohlc"]["close"]) for k, v in ohlc_data.items() if v.get("ohlc", {}).get("close", 0) > 0}
+        self.causal = Causal5mEngine(pdc_map)
+
+        today_d = date.today()
+        tokens: list[int] = []
+        self.token_to_meta.clear()
+        self.tradingsymbol_map.clear()
+
+        nse_inst = self.kite.instruments("NSE")
+        bse_inst = self.kite.instruments("BSE")
+        nfo_inst = self.kite.instruments("NFO")
+        bfo_inst = self.kite.instruments("BFO")
+
+        want_nse = set(hw_syms) | set(SECTOR_INDICES) | {"NIFTY 50"}
+        for r in nse_inst:
+            if r["tradingsymbol"] in want_nse:
+                tok = int(r["instrument_token"])
+                tokens.append(tok)
+                kind = "SPOT" if r["tradingsymbol"] == "NIFTY 50" else "CAUSAL"
+                self.token_to_meta[tok] = {"kind": kind, "symbol": "NIFTY" if kind == "SPOT" else r["tradingsymbol"]}
+
+        for r in bse_inst:
+            if r["tradingsymbol"] == "SENSEX":
+                tok = int(r["instrument_token"])
+                tokens.append(tok)
+                self.token_to_meta[tok] = {"kind": "SPOT", "symbol": "SENSEX"}
+                break
+
+        def subscribe_options(insts, sym, exch, dte_rng, spot_ref, step, band, env_override):
+            cands = {}
+            for r in insts:
+                if r.get("name") == sym and r.get("instrument_type") in ("CE", "PE") and r.get("expiry"):
+                    exp = r["expiry"]
+                    dte = (exp - today_d).days
+                    if dte_rng[0] <= dte <= dte_rng[1]:
+                        cands[exp] = dte
+            if not cands:
+                return
+            target_exp = min(cands, key=lambda e: cands[e])
+            self.active_expiry[sym] = (target_exp.isoformat(), cands[target_exp])
+            center = round(spot_ref / step) * step if spot_ref > 0 else 0
+            lot_detected = False
+            for r in insts:
+                if r.get("name") == sym and r.get("expiry") == target_exp and r.get("instrument_type") in ("CE", "PE"):
+                    if not lot_detected and not env_override and int(r.get("lot_size") or 0) > 0:
+                        self.engine.set_live_lot_size(sym, int(r["lot_size"]))
+                        lot_detected = True
+                    st = float(r["strike"])
+                    if center == 0 or abs(st - center) <= band:
+                        tok = int(r["instrument_token"])
+                        tokens.append(tok)
+                        self.token_to_meta[tok] = {"kind": "OPT", "symbol": sym, "strike": st, "side": r["instrument_type"]}
+                        self.tradingsymbol_map[(sym, st, r["instrument_type"])] = (exch, r["tradingsymbol"])
+
+        subscribe_options(nfo_inst, "NIFTY", "NFO", NIFTY_DTE_RANGE, pdc_map.get("NIFTY 50", 0), 50, 600, NIFTY_LOT_SIZE_OVERRIDE)
+        subscribe_options(bfo_inst, "SENSEX", "BFO", SENSEX_DTE_RANGE, pdc_map.get("SENSEX", 0), 100, 1500, SENSEX_LOT_SIZE_OVERRIDE)
+
+        if self.kws:
+            try:
+                self.kws.close()
+            except Exception:
+                pass
+        self.kws = KiteTicker(KITE_API_KEY, access_token)
+
+        def on_connect(ws, _resp):
+            ws.subscribe(tokens)
+            ws.set_mode(ws.MODE_FULL, tokens)
+            self.connected = True
+            tg_send(
+                f"✅ <b>Clean Master V3 Connected</b> ({EXECUTION_MODE} mode)\n"
+                f"User: {profile.get('user_name', 'OK')} | Tokens: {len(tokens)}\n"
+                f"Auto Lots: NIFTY={self.engine.live_lot_sizes['NIFTY']} | SENSEX={self.engine.live_lot_sizes['SENSEX']}\n"
+                f"Expiries: {self.active_expiry}"
+            )
+
+        def on_ticks(_ws, ticks):
+            now_ep = time.time()
+            self.last_tick_ist = datetime.fromtimestamp(now_ep, IST).strftime("%H:%M:%S")
+            for tk in ticks:
+                meta = self.token_to_meta.get(tk["instrument_token"])
+                if not meta:
+                    continue
+                ltp = float(tk.get("last_price") or 0.0)
+                if meta["kind"] == "CAUSAL" and self.causal:
+                    self.causal.on_tick(meta["symbol"], ltp, now_ep)
+                elif meta["kind"] == "SPOT" and ltp > 0:
+                    self.latest_spot[meta["symbol"]] = ltp
+                elif meta["kind"] == "OPT":
+                    depth = tk.get("depth") or {}
+                    buys, sells = depth.get("buy") or [], depth.get("sell") or []
+                    bid = float(buys[0]["price"]) if buys else 0.0
+                    ask = float(sells[0]["price"]) if sells else 0.0
+                    ex_ts = tk.get("exchange_timestamp")
+                    qage = (now_ep - ex_ts.timestamp()) if isinstance(ex_ts, datetime) else 0.0
+                    self.latest_quotes[meta["symbol"]][(meta["strike"], meta["side"])] = {
+                        "ltp": ltp, "bid": bid, "ask": ask,
+                        "oi": float(tk.get("oi") or 0.0),
+                        "quote_age_seconds": qage,
+                    }
+
+        def on_close(_ws, _code, _reason):
+            self.connected = False
+
+        self.kws.on_connect = on_connect
+        self.kws.on_ticks = on_ticks
+        self.kws.on_close = on_close
+        self.kws.connect(threaded=True)
+        return f"Connected ({len(tokens)} tokens, mode={EXECUTION_MODE})."
+
+    def _place_live_order(self, sym: str, strike: float, side: str, txn: str, qty: int, ref_price: float) -> str:
+        if EXECUTION_MODE != "LIVE" or self.kite is None:
+            return ""
+        exch, tsym = self.tradingsymbol_map[(sym, strike, side)]
+        if exch == "BFO":
+            limit_px = round(ref_price * (1 + BFO_LIMIT_BUFFER_PCT if txn == "BUY" else 1 - BFO_LIMIT_BUFFER_PCT), 1)
+            return str(self.kite.place_order(
+                variety=self.kite.VARIETY_REGULAR, exchange=exch, tradingsymbol=tsym,
+                transaction_type=txn, quantity=qty, product=self.kite.PRODUCT_MIS,
+                order_type=self.kite.ORDER_TYPE_LIMIT, price=limit_px,
+            ))
+        return str(self.kite.place_order(
+            variety=self.kite.VARIETY_REGULAR, exchange=exch, tradingsymbol=tsym,
+            transaction_type=txn, quantity=qty, product=self.kite.PRODUCT_MIS,
+            order_type=self.kite.ORDER_TYPE_MARKET,
+        ))
+
+    def send_eod_telegram(self, day: str) -> None:
+        rows = get_trades_by_date(day)
+        core = [r for r in rows if r["execution_mode"] != "SHADOW"]
+        shad = [r for r in rows if r["execution_mode"] == "SHADOW"]
+        c_net = sum(r["pnl_real_1l"] for r in core)
+        s_net = sum(r["pnl_real_1l"] for r in shad)
+        link = f"\nDashboard: {PUBLIC_BASE_URL}/eod?d={day}" if PUBLIC_BASE_URL else ""
+        tg_send(
+            f"📋 <b>Clean Master V3 EOD ({day} — {EXECUTION_MODE})</b>\n"
+            f"Core 2-Leg: <b>{len(core)} trades | ₹{c_net:+,.1f}</b>\n"
+            f"Shadow PM CE: <b>{len(shad)} trades | ₹{s_net:+,.1f}</b>{link}"
+        )
+
+    def minute_loop(self) -> None:
+        last_min = -1
+        while True:
+            time.sleep(1.0)
+            now = datetime.now(IST)
+            day_str = now.strftime("%Y-%m-%d")
+            hm = now.hour * 100 + now.minute
+
+            if day_str != self.today:
+                self.today = day_str
+                self.engine = CleanMasterV3Engine(self.today)
+                self.connected = False
+                self.persist_engine_state()
+
+            # Weekday 08:50 AM IST 1-Tap Login Reminder
+            if now.weekday() < 5 and hm == MORNING_LOGIN_REMINDER_HM and self.reminder_sent_date != day_str and not self.connected:
+                self.reminder_sent_date = day_str
+                url = kite_login_url()
+                tg_send(f"⏰ <b>08:50 AM Kite Connect Reminder</b>\nTap once to connect before 09:15 IST:\n{url}")
+
+            # Weekday 15:20 PM IST Auto EOD Telegram Summary
+            if now.weekday() < 5 and hm == EOD_SUMMARY_HM and self.eod_sent_date != day_str:
+                self.eod_sent_date = day_str
+                self.send_eod_telegram(day_str)
+
+            if not self.connected or self.causal is None:
+                continue
+            cur_min = now.hour * 60 + now.minute
+            if cur_min == last_min or now.second < 2:
+                continue
+            last_min = cur_min
+            t_ep = time.time()
+            changed = False
+            for sym in ("SENSEX", "NIFTY"):
+                if sym not in self.latest_spot or sym not in self.active_expiry:
+                    continue
+                exp_s, dte = self.active_expiry[sym]
+                acts = self.engine.on_minute_snapshot(
+                    sym, t_ep, self.latest_spot[sym], None, exp_s, dte,
+                    dict(self.latest_quotes[sym]), self.causal.latest_signals,
+                )
+                for a in acts:
+                    changed = True
+                    if a["action"] == "ENTRY":
+                        p = a["pos"]
+                        oid = self._place_live_order(p["symbol"], p["strike"], p["side"], "BUY", int(p["qty"]), p["entry_ask"]) if a["scope"] == "CORE" else ""
+                        if oid and self.engine.core_pos:
+                            self.engine.core_pos["order_ids"] = oid
+                        tg_send(f"🟢 <b>[{a['mode']}] ENTRY {p['leg']}</b>\n{p['symbol']} {int(p['strike'])}{p['side']} (qty {p['qty']}) @ {p['entry_ask']:.2f} ({p['signal']})")
+                    elif a["action"] == "EXIT":
+                        tr = a["trade"]
+                        if a["scope"] == "CORE":
+                            self._place_live_order(tr["symbol"], tr["strike"], tr["side"], "SELL", int(tr["lot_size"]), tr["exit_bid"])
+                        save_trade(tr)
+                        icon = "✅" if tr["pnl_real_1l"] > 0 else "🔴"
+                        tg_send(
+                            f"{icon} <b>[{tr['execution_mode']}] EXIT {tr['leg']}</b> ({tr['exit_reason']})\n"
+                            f"{tr['symbol']} {int(tr['strike'])}{tr['side']} | {tr['entry_ask']:.2f} → {tr['exit_bid']:.2f}\n"
+                            f"Net Real: <b>₹{tr['pnl_real_1l']:+,.1f}</b>"
+                        )
+                    elif a["action"] == "MAX_LOSS_PAUSE":
+                        tg_send(f"🛑 <b>DAILY MAX-LOSS GUARD TRIGGERED</b>\nCore PnL: ₹{a['daily_core_pnl']:+,.1f} (limit -₹{MAX_DAILY_LOSS_INR:,.0f}). New entries PAUSED.")
+            if changed:
+                self.persist_engine_state()
+
+
+rt = WorkerRuntime()
+
+
+def telegram_poll_loop() -> None:
+    if not TELEGRAM_BOT_TOKEN:
+        return
+    offset = 0
+    while True:
+        try:
+            r = requests.get(
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates",
+                params={"timeout": 25, "offset": offset},
+                timeout=30,
+            ).json()
+            for u in r.get("result", []):
+                offset = u["update_id"] + 1
+                msg = u.get("message") or {}
+                if str(msg.get("chat", {}).get("id", "")) != str(TELEGRAM_CHAT_ID):
+                    continue
+                txt = (msg.get("text") or "").strip()
+                if txt.startswith("/status"):
+                    tg_send(
+                        f"📊 <b>Clean Master V3 Status (v2)</b>\nMode: <b>{EXECUTION_MODE}</b> | Connected: {rt.connected}\n"
+                        f"Paused: {rt.engine.paused} | Killed: {rt.engine.killed} | Day Core PnL: ₹{rt.engine.daily_core_pnl:+,.1f}\n"
+                        f"Core Open: {rt.engine.core_pos['leg'] if rt.engine.core_pos else 'None'} | "
+                        f"Shadow Open: {rt.engine.shadow_pos['leg'] if rt.engine.shadow_pos else 'None'}\n"
+                        f"Last Tick: {rt.last_tick_ist} IST"
+                    )
+                elif txt.startswith("/login"):
+                    tg_send(f"🔑 Tap to login to Kite:\n{kite_login_url()}")
+                elif txt.startswith("/eod"):
+                    rt.send_eod_telegram(rt.today)
+                elif txt.startswith("/pause"):
+                    rt.engine.paused = True
+                    rt.persist_engine_state()
+                    tg_send("⏸️ New entries PAUSED (open positions still managed).")
+                elif txt.startswith("/resume"):
+                    rt.engine.paused = False
+                    rt.engine.killed = False
+                    rt.persist_engine_state()
+                    tg_send("▶️ Worker RESUMED.")
+                elif txt.startswith("/kill"):
+                    rt.engine.killed = True
+                    rt.persist_engine_state()
+                    tg_send("🛑 KILL SWITCH ACTIVATED — no new entries until /resume.")
+                elif txt.startswith("/token "):
+                    req_tok = txt.split(" ", 1)[1].strip()
+                    try:
+                        k = KiteConnect(api_key=KITE_API_KEY)
+                        sess = k.generate_session(req_tok, api_secret=KITE_API_SECRET)
+                        acc = sess["access_token"]
+                        save_kv("kite_access_token", acc)
+                        save_kv("kite_token_date", rt.today)
+                        res = rt.boot_kite(acc)
+                        tg_send(f"🔑 Token updated! {res}")
+                    except Exception as e:
+                        tg_send(f"❌ Token error: {e}")
+        except Exception:
+            time.sleep(3)
+
+
+@app.on_event("startup")
+def on_startup() -> None:
+    init_db()
+    restored = rt.engine.restore_state(load_json_state("engine_state"))
+    saved_tok = load_kv("kite_access_token") if load_kv("kite_token_date") == rt.today else None
+    tok = saved_tok or KITE_ACCESS_TOKEN
+    if tok:
+        try:
+            rt.boot_kite(tok)
+        except Exception as e:
+            tg_send(f"⚠️ Startup Kite login failed (tap /login): {e}")
+    else:
+        tg_send(
+            f"ℹ️ Clean Master V3 v2 ({EXECUTION_MODE}) booted{' (state restored)' if restored else ''}.\n"
+            f"Tap to connect Kite: {kite_login_url()}"
+        )
+    threading.Thread(target=rt.minute_loop, daemon=True).start()
+    threading.Thread(target=telegram_poll_loop, daemon=True).start()
+
+
+@app.get("/health")
+def health() -> dict[str, Any]:
+    return {"ok": True, "version": "v2_FINAL", "mode": EXECUTION_MODE, "connected": rt.connected, "last_tick_ist": rt.last_tick_ist}
+
+
+@app.get("/login")
+def login_redirect():
+    return RedirectResponse(url=kite_login_url())
+
+
+@app.get("/kite/callback", response_class=HTMLResponse)
+def kite_callback(request_token: str = Query(...), status: str = Query("success")) -> str:
+    if status != "success":
+        return "<h3>Kite login cancelled or failed. Please retry.</h3>"
+    try:
+        k = KiteConnect(api_key=KITE_API_KEY)
+        sess = k.generate_session(request_token, api_secret=KITE_API_SECRET)
+        acc = sess["access_token"]
+        save_kv("kite_access_token", acc)
+        save_kv("kite_token_date", rt.today)
+        res = rt.boot_kite(acc)
+        return f"<h2>✅ Clean Master V3 Connected!</h2><p>{res}</p><p>You can close this tab now. <a href='/eod'>Open EOD Dashboard</a></p>"
+    except Exception as e:
+        tg_send(f"❌ Callback login error: {e}")
+        return f"<h3>❌ Login failed: {e}</h3>"
+
+
+@app.get("/eod", response_class=HTMLResponse)
+def eod_dashboard(d: str | None = None) -> str:
+    day = d or rt.today
+    rows = get_trades_by_date(day)
+    core_net = sum(r["pnl_real_1l"] for r in rows if r["execution_mode"] != "SHADOW")
+    sh_net = sum(r["pnl_real_1l"] for r in rows if r["execution_mode"] == "SHADOW")
+    trs = "".join(
+        f"<tr><td>{r['execution_mode']}</td><td>{r['symbol']}</td><td>{r['leg']}</td>"
+        f"<td>{int(r['strike'])}{r['side']}</td><td>{r['entry_ist']}→{r['exit_ist']}</td>"
+        f"<td>{r['exit_reason']}</td><td>{r['raw_pts']:+.2f}</td><td><b>₹{r['pnl_real_1l']:+,.1f}</b></td></tr>"
+        for r in rows
+    ) or "<tr><td colspan='8'>No trades recorded for this date yet.</td></tr>"
+    return f"""
+    <html><head><title>Clean Master V3 EOD — {day}</title>
+    <style>body{{font-family:sans-serif;max-width:920px;margin:24px auto;padding:0 16px}}
+    table{{width:100%;border-collapse:collapse}}th,td{{border:1px solid #ddd;padding:8px;text-align:left}}
+    th{{background:#f4f4f4}}</style></head><body>
+    <h2>OptionPilot Clean Master V3 v2 — {day} ({EXECUTION_MODE})</h2>
+    <p><b>Core 2-Leg Net:</b> ₹{core_net:+,.1f} &nbsp;|&nbsp; <b>Shadow PM CE Net:</b> ₹{sh_net:+,.1f} &nbsp;|&nbsp;
+    <b>Feed:</b> {'LIVE' if rt.connected else '<a href=/login>Tap to Connect Kite</a>'}</p>
+    <table><tr><th>Mode</th><th>Symbol</th><th>Leg</th><th>Contract</th><th>Time (IST)</th><th>Exit</th><th>Raw Pts</th><th>Net</th></tr>{trs}</table>
+    </body></html>
+    """

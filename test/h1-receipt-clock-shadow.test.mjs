@@ -1,3 +1,4 @@
+import { evaluateNiftyC3Signal } from '../nifty-c3-shadow-decision.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
@@ -299,4 +300,31 @@ test('diagnostic failure does not interrupt live recorder or selector evidence',
   assert.equal(result.attempted, 1);
   assert.ok(written.includes('LIVE'));
   assert.ok(written.includes('H1_EXECUTION_CANDIDATE_DECISION'));
+});
+
+test('NIFTY C3 reports a fixed CE signal only with fully available causal inputs', () => {
+  const input = {
+    symbol: "NIFTY", snapshotId: "nifty-c3-1300", observedAt: "2026-12-04T13:00:00+05:30",
+    readyAt: "2026-12-04T13:00:08+05:30", expiry: "2026-12-08", spot: 25500, vwap: 25495,
+    calls: [{strike: 25500, openInterest: 10}, {strike: 25550, openInterest: 20}],
+    hasPutBook: true,
+    fiveMinute: {closedAt: "2026-12-04T13:00:00+05:30", coveredWeight: 0.35,
+      returnVsPreviousClosePct: 0.16, slope15mPct: 0.06, aboveSessionLowPct: 0.15,
+      sectorCount: 5, bullishSectorFraction: 0.60},
+  };
+  const decision = evaluateNiftyC3Signal(input);
+  assert.equal(decision.reason, "CAUSAL_RISE");
+  assert.equal(decision.strike, 25500);
+  assert.equal(decision.side, "CE");
+  assert.equal(evaluateNiftyC3Signal({...input, spot: 25501}).reason, "CALL_WALL_GAP_UNDER_50");
+  assert.equal(evaluateNiftyC3Signal({...input, fiveMinute: null}).reason, "CAUSAL_BAR_MISSING");
+  assert.equal(evaluateNiftyC3Signal({...input, fiveMinute: {...input.fiveMinute, coveredWeight: 0.25}}).reason,
+    "CAUSAL_INPUT_COVERAGE_INVALID");
+  assert.equal(evaluateNiftyC3Signal({...input, fiveMinute: {...input.fiveMinute,
+    closedAt: "2026-12-04T13:00:01+05:30"}}).reason, "CAUSAL_BAR_UNAVAILABLE_AT_SIGNAL");
+  assert.equal(evaluateNiftyC3Signal({...input, fiveMinute: {...input.fiveMinute,
+    bullishSectorFraction: 0.59}}).reason, "CAUSAL_RULE_NOT_MET");
+  assert.equal(evaluateNiftyC3Signal({...input, fiveMinute: {...input.fiveMinute,
+    returnVsPreviousClosePct: 0.1, slope15mPct: 0.09, bullishSectorFraction: 0.59}}).reason,
+    "CAUSAL_RECOVERY");
 });

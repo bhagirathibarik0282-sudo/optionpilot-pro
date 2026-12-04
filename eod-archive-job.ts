@@ -5,7 +5,7 @@ import { uploadEodArchiveToDrive } from "./eod-drive-upload.js";
 const { Pool } = pg;
 const MEANINGFUL_NARRATIVE_KIND = "meaningful_narrative_event";
 // Recovered records are attributed to their observed session, not insertion day.
-const RESEARCH_MEMORY_KINDS = ["CAS_CLOSING_FIXED_CONTRACT_MEMORY_V1", "INTRADAY_NOTABLE_EVENT_V1", "INTRADAY_PREMIUM_RESPONSE_V1", "INTRADAY_MEMORY_SESSION_RECEIPT_V1", "H1_RECEIPT_CLOCK_SHADOW_V1"];
+const RESEARCH_MEMORY_KINDS = ["CAS_CLOSING_FIXED_CONTRACT_MEMORY_V1", "INTRADAY_NOTABLE_EVENT_V1", "INTRADAY_PREMIUM_RESPONSE_V1", "INTRADAY_MEMORY_SESSION_RECEIPT_V1", "H1_RECEIPT_CLOCK_SHADOW_V1", "MASTER_V3_RECEIPT_CLOCK_SHADOW_V1"];
 
 function getPool() {
   const url = process.env.DATABASE_URL?.trim();

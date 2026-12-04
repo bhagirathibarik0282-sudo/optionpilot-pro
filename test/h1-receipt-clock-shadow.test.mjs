@@ -6,9 +6,10 @@ import test from 'node:test';
 import {
   buildH1ReceiptClockShadow, captureH1OptionReceipt, captureH1SpotReceipt,
   classifyH1ReceiptClock, h1ReceiptClockPairAt, hasH1ReceiptClockPilot,
-  linkH1ReceiptClockPilot, sealH1ReceiptClockPilot, startH1ReceiptClockPilot,
+  linkH1ReceiptClockPilot, masterV3ReceiptLegAt, sealH1ReceiptClockPilot, startH1ReceiptClockPilot,
 } from '../h1-receipt-clock-shadow.ts';
 import { premiumRecordStatus } from '../h1-premium-record-quality.ts';
+import { auditMasterV3Receipts } from '../scripts/master-v3-receipt-audit.mjs';
 
 const start = "2026-12-03T06:32:32.083Z";
 const ready = "2026-12-03T06:33:18.400Z";
@@ -96,6 +97,75 @@ test('one-session capture does not write after market close or after midnight', 
   }
 });
 
+function masterFixture(symbol, { depth = 65, pilotDate = tradeDate } = {}) {
+  const side = symbol === 'NIFTY' ? 'PE' : 'CE';
+  const strike = symbol === 'NIFTY' ? 25550 : 84000;
+  const lotSize = symbol === 'NIFTY' ? 65 : 20;
+  const book = (bucket, date, bid = 150) => ({
+    expiry: bucket, expiryDate: new Date(date),
+    ceStrikes: [makeLeg('CE', { strike, expiryDate: date, bid })],
+    peStrikes: [makeLeg('PE', { strike, expiryDate: date, bid })],
+  });
+  const m = fixture({ symbol, atmStrike: strike, spot: strike, expiries: [
+    book('Current Expiry', tradeDate), book('Next Expiry', expiry), book('Monthly', expiry, 140),
+  ] });
+  startH1ReceiptClockPilot(m, symbol, start, undefined, pilotDate);
+  captureH1SpotReceipt(m, "2026-12-03T06:32:40.000Z", "2026-12-03T06:32:39.000Z");
+  captureH1OptionReceipt(m, expiry, strike, side, { ...proof, lotSize, askQty: depth, bidQty: lotSize }, 'Next Expiry');
+  captureH1OptionReceipt(m, expiry, strike, side, { ...proof, lotSize, askQty: 0, bidQty: 0 }, 'Monthly');
+  sealH1ReceiptClockPilot(m, ready);
+  return { m, side, strike, lotSize };
+}
+
+test('Master V3 capture is date-gated per index and uses the exact eligible expiry and book', () => {
+  for (const symbol of ['NIFTY', 'SENSEX']) {
+    const { m, side, strike, lotSize } = masterFixture(symbol);
+    assert.equal(buildH1ReceiptClockShadow(m, m, 'TRUE'), null);
+    const f = buildH1ReceiptClockShadow(m, m, 'TRUE', true);
+    assert.equal(f.version, 'MASTER_V3_RECEIPT_CLOCK_SHADOW_V1');
+    assert.equal(f.memoryKey, symbol + '/2026-12-03T06:33:00.000Z');
+    assert.equal(f.selectedExpiry, expiry);
+    assert.equal(f.options.length, 1);
+    assert.equal(f.options[0].side, side);
+    assert.equal(masterV3ReceiptLegAt(f, persisted, persisted, expiry, strike, side, 'BUY')?.price, 152);
+    assert.equal(masterV3ReceiptLegAt(f, persisted, persisted, expiry, strike, side, 'SELL')?.quantity, lotSize);
+    assert.equal(masterV3ReceiptLegAt(f, persisted, ready, expiry, strike, side, 'BUY'), null);
+    assert.equal(masterV3ReceiptLegAt(f, persisted, persisted, expiry, strike + 50, side, 'BUY'), null);
+    assert.equal(masterV3ReceiptLegAt(f, persisted, persisted, expiry, strike, side === 'CE' ? 'PE' : 'CE', 'BUY'), null);
+  }
+  for (const { m } of [masterFixture('BANKNIFTY'), masterFixture('NIFTY', { pilotDate: '2026-12-02' })]) {
+    assert.equal(hasH1ReceiptClockPilot(m), false);
+    assert.equal(buildH1ReceiptClockShadow(m, m, 'TRUE', true), null);
+  }
+});
+
+test('Master V3 refuses insufficient entry depth, missing eligible expiry and unverified spot-option alignment', () => {
+  const { m, side, strike } = masterFixture('SENSEX', { depth: 19 });
+  const f = buildH1ReceiptClockShadow(m, m, 'TRUE', true);
+  assert.equal(masterV3ReceiptLegAt(f, persisted, persisted, expiry, strike, side, 'BUY'), null);
+  assert.equal(masterV3ReceiptLegAt(f, persisted, persisted, expiry, strike, side, 'SELL')?.price, 150);
+  f.spot.packetAt = "2026-12-03T06:32:32.999Z";
+  assert.equal(masterV3ReceiptLegAt(f, persisted, persisted, expiry, strike, side, 'SELL'), null);
+  m.expiries = m.expiries.slice(0, 1);
+  assert.equal(buildH1ReceiptClockShadow(m, m, 'TRUE', true).selectedExpiry, null);
+});
+
+test('the Master V3 EOD audit requires stored and usable one-lot quotes on both indices', () => {
+  const researchMemories = ['NIFTY', 'SENSEX'].map(symbol => {
+    const { m } = masterFixture(symbol);
+    const payload = buildH1ReceiptClockShadow(m, m, 'TRUE', true);
+    return { kind: payload.version, created_at: persisted, payload };
+  });
+  const archive = { tradingDate: tradeDate, researchMemories };
+  assert.equal(auditMasterV3Receipts(archive).quoteEvidenceBothIndices, true);
+  assert.equal(auditMasterV3Receipts({ ...archive, researchMemories: researchMemories.slice(0, 1) }).quoteEvidenceBothIndices, false);
+  assert.equal(auditMasterV3Receipts({ ...archive, researchMemories: [...researchMemories, researchMemories[1]] }).byIndex.SENSEX.duplicateMinutes, 1);
+  researchMemories[1].created_at = "2026-12-03T06:32:32.999Z";
+  const result = auditMasterV3Receipts(archive);
+  assert.equal(result.quoteEvidenceBothIndices, false);
+  assert.equal(result.byIndex.SENSEX.usableAskMarks, 0);
+});
+
 const source = p => readFileSync(new URL('../' + p, import.meta.url), 'utf8');
 const withStrippedTypes = s => stripTypeScriptTypes(s.replace(/^import[\s\S]*?;\n/gm,'').replace(/^export /gm,''));
 test('real H1 bridge preserves normalized start-time path and writes separately only when piloted', async () => {
@@ -112,6 +182,10 @@ test('real H1 bridge preserves normalized start-time path and writes separately 
   assert.equal(live.length,2); assert.equal(live[1].now.toISOString(), start);
   assert.equal(live[0].calculationVersion,live[1].calculationVersion);
   assert.equal(shadow[0].snapshotReadyAt,ready);
+  await c.recordH1FromRuntimeSnapshot(['NIFTY','SENSEX'].map(s => masterFixture(s).m),'TRUE');
+  assert.deepEqual(shadow.slice(1).map(frame => [frame.symbol, frame.version]), [
+    ['NIFTY','MASTER_V3_RECEIPT_CLOCK_SHADOW_V1'], ['SENSEX','MASTER_V3_RECEIPT_CLOCK_SHADOW_V1'],
+  ]);
 });
 
 test('actual Kite quote function stamps the successful response, also after a retry', async () => {
@@ -140,7 +214,8 @@ test('EOD allows the pilot kind and preserves the archived record creation time'
   vm.runInContext(withStrippedTypes(source('eod-archive-job.ts')).split('if (import.meta.url')[0],c);
   await c.buildPayload({query:async (q,p)=>{
     assert.match(q,/jsonb_agg\(to_jsonb\(t\).*researchMemories/s);
-    assert.ok(p[2].includes('H1_RECEIPT_CLOCK_SHADOW_V1')); return {rows:[]};
+    assert.ok(p[2].includes('H1_RECEIPT_CLOCK_SHADOW_V1'));
+    assert.ok(p[2].includes('MASTER_V3_RECEIPT_CLOCK_SHADOW_V1')); return {rows:[]};
   }},tradeDate);
 });
 

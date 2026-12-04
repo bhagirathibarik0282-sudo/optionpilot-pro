@@ -6558,7 +6558,8 @@ async function fetchIndexData(
   };
 
   try {
-    startH1ReceiptClockPilot(baseMetrics, symbol, timestamp, process.env.OPTIONPILOT_H1_RECEIPT_CLOCK_PILOT_DATE);
+    startH1ReceiptClockPilot(baseMetrics, symbol, timestamp, process.env.OPTIONPILOT_H1_RECEIPT_CLOCK_PILOT_DATE,
+      process.env.OPTIONPILOT_MASTER_V3_RECEIPT_PILOT_DATE);
     const receiptPilot = hasH1ReceiptClockPilot(baseMetrics);
     console.log(`\n========== [${symbol}] STARTING FETCH ==========`);
 
@@ -6878,7 +6879,9 @@ async function fetchIndexData(
                 if (receiptPilot) captureH1OptionReceipt(baseMetrics, expiryDate, strike, "CE", {
                   receivedAt: optionReceivedAt, packetAt: parseKiteTimestampToUtcIso(q.timestamp),
                   lastTradeAt: parseKiteTimestampToUtcIso(q.last_trade_time),
-                });
+                  bidQty: q.depth?.buy?.[0]?.quantity ?? null, askQty: q.depth?.sell?.[0]?.quantity ?? null,
+                  lotSize: ceInst.lot_size,
+                }, expiryName);
                 const dayHigh = q.ohlc?.high || q.last_price;
                 const dayLow = q.ohlc?.low || q.last_price;
                 const levels = pdhPdlMap.get(ceInst.instrument_token) || { pdh: 0, pdl: 0 };
@@ -6934,7 +6937,9 @@ async function fetchIndexData(
                 if (receiptPilot) captureH1OptionReceipt(baseMetrics, expiryDate, strike, "PE", {
                   receivedAt: optionReceivedAt, packetAt: parseKiteTimestampToUtcIso(q.timestamp),
                   lastTradeAt: parseKiteTimestampToUtcIso(q.last_trade_time),
-                });
+                  bidQty: q.depth?.buy?.[0]?.quantity ?? null, askQty: q.depth?.sell?.[0]?.quantity ?? null,
+                  lotSize: peInst.lot_size,
+                }, expiryName);
                 const dayHigh = q.ohlc?.high || q.last_price;
                 const dayLow = q.ohlc?.low || q.last_price;
                 const levels = pdhPdlMap.get(peInst.instrument_token) || { pdh: 0, pdl: 0 };

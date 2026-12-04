@@ -1,30 +1,42 @@
 /**
- * One-session NIFTY research pilot. This module has no authority to modify
+ * One-session research capture. This module has no authority to modify
  * normalized rows, candidate decisions, or live/replay views.
  */
 import { premiumRecordStatus } from "./h1-premium-record-quality.js";
 
 export const H1_RECEIPT_CLOCK_SHADOW = "H1_RECEIPT_CLOCK_SHADOW_V1";
+export const MASTER_V3_RECEIPT_CLOCK_SHADOW = "MASTER_V3_RECEIPT_CLOCK_SHADOW_V1";
 export const H1_RECEIPT_CLOCK_MAX_LAG_MS = 60_000;
 export const H1_RECEIPT_CLOCK_MAX_SKEW_MS = 5_000;
 const IST_OFFSET_MS = 19_800_000;
 const MINUTE_MS = 60_000;
 const MAX_STRIKE_DISTANCE = 250;
 const MAX_SPOT_OPTION_PACKET_GAP_MS = 15_000;
+const MASTER_V3_LEGS = {
+  NIFTY: { minDte: 4, maxDte: 7, side: "PE", strikeStep: 50 },
+  SENSEX: { minDte: 3, maxDte: 8, side: "CE", strikeStep: 100 },
+} as const;
 
 type Side = "CE" | "PE";
 type NullableTimestamp = string | null;
-type Evidence = { receivedAt: NullableTimestamp; packetAt: NullableTimestamp; lastTradeAt: NullableTimestamp };
+type Evidence = {
+  receivedAt: NullableTimestamp; packetAt: NullableTimestamp; lastTradeAt: NullableTimestamp;
+  bidQty?: number | null; askQty?: number | null; lotSize?: number | null;
+};
 type Capture = {
+  symbol: string;
+  legacy: boolean;
+  masterV3: boolean;
   startedAt: string;
   readyAt: string | null;
   spot: { receivedAt: NullableTimestamp; packetAt: NullableTimestamp } | null;
   legs: Map<string, Evidence>;
+  masterV3Legs: Map<string, Evidence>;
 };
 type Leg = { strike: number; expiryDate: string | null; optionType: Side | null; lastPrice: number; bid: number; ask: number; iv: number };
 type ShadowMarket = {
   symbol: string; snapshotId: string; atmStrike: number; spot: number; pdh: number; pdl: number; vix: number;
-  expiries: { expiryDate: Date; ceStrikes: Leg[]; peStrikes: Leg[] }[];
+  expiries: { expiry?: string; expiryDate: Date; ceStrikes: Leg[]; peStrikes: Leg[] }[];
 };
 
 const clockEvidence = new WeakMap<object, Capture>();
@@ -38,10 +50,16 @@ const positive = (v: number) => Number.isFinite(v) && v > 0 ? v : null;
 const key = (expiry: string, strike: number, side: Side) => `${expiry}/${strike}/${side}`;
 
 /** A date, not a persistent on/off switch. Nothing is captured on other sessions. */
-export function startH1ReceiptClockPilot(target: object, symbol: string, startedAt: string, configuredDate: string | undefined) {
+export function startH1ReceiptClockPilot(
+  target: object, symbol: string, startedAt: string, configuredDate: string | undefined, masterV3Date?: string,
+) {
   const ms = stamp(startedAt);
-  if (symbol !== "NIFTY" || !Number.isFinite(ms) || configuredDate?.trim() !== day(ms)) return;
-  clockEvidence.set(target, { startedAt, readyAt: null, spot: null, legs: new Map() });
+  if (!Number.isFinite(ms)) return;
+  const tradeDate = day(ms);
+  const legacy = symbol === "NIFTY" && configuredDate?.trim() === tradeDate;
+  const masterV3 = (symbol === "NIFTY" || symbol === "SENSEX") && masterV3Date?.trim() === tradeDate;
+  if (!legacy && !masterV3) return;
+  clockEvidence.set(target, { symbol, legacy, masterV3, startedAt, readyAt: null, spot: null, legs: new Map(), masterV3Legs: new Map() });
 }
 export function hasH1ReceiptClockPilot(target: object): boolean {
   return clockEvidence.has(target);
@@ -50,9 +68,14 @@ export function captureH1SpotReceipt(target: object, receivedAt: NullableTimesta
   const capture = clockEvidence.get(target);
   if (capture && !capture.readyAt) capture.spot = { receivedAt, packetAt };
 }
-export function captureH1OptionReceipt(target: object, expiry: string, strike: number, side: Side, evidence: Evidence) {
+export function captureH1OptionReceipt(
+  target: object, expiry: string, strike: number, side: Side, evidence: Evidence, expiryBucket?: string,
+) {
   const capture = clockEvidence.get(target);
-  if (capture && !capture.readyAt) capture.legs.set(key(expiry, strike, side), evidence);
+  if (!capture || capture.readyAt) return;
+  const contract = key(expiry, strike, side);
+  if (capture.legacy) capture.legs.set(contract, evidence);
+  if (capture.masterV3 && expiryBucket) capture.masterV3Legs.set(`${expiryBucket}/${contract}`, evidence);
 }
 export function sealH1ReceiptClockPilot(target: object, readyAt: string) {
   const capture = clockEvidence.get(target);
@@ -87,9 +110,10 @@ export function classifyH1ReceiptClock(
   return { status: "SHADOW_TIMING_ELIGIBLE", usableAt: iso(usable) };
 }
 
-export function buildH1ReceiptClockShadow(target: object, market: ShadowMarket, truthVerdict: string) {
+export function buildH1ReceiptClockShadow(target: object, market: ShadowMarket, truthVerdict: string, masterV3 = false) {
   const capture = clockEvidence.get(target);
-  if (!capture?.readyAt || market.symbol !== "NIFTY" || !positive(market.spot) || !positive(market.atmStrike)) return null;
+  if (!capture?.readyAt || capture.symbol !== market.symbol ||
+      !(masterV3 ? capture.masterV3 : capture.legacy) || !positive(market.spot) || !positive(market.atmStrike)) return null;
   const start = stamp(capture.startedAt), ready = stamp(capture.readyAt);
   if (![start, ready].every(Number.isFinite) || ready < start || day(start) !== day(ready)) return null;
   const tradeDate = day(ready);
@@ -103,8 +127,16 @@ export function buildH1ReceiptClockShadow(target: object, market: ShadowMarket, 
     const expiryDay = day(ms);
     expiryByDay.set(expiryDay, [...(expiryByDay.get(expiryDay) ?? []), expiry]);
   }
-  const exp = [...expiryByDay].sort(([a], [b]) => a.localeCompare(b)).slice(0, 2)
-    .flatMap(([, candidates]) => candidates.length === 1 ? candidates : []);
+  const expiryDays = [...expiryByDay].sort(([a], [b]) => a.localeCompare(b));
+  const config = masterV3 ? MASTER_V3_LEGS[market.symbol as keyof typeof MASTER_V3_LEGS] : null;
+  const selected = config ? expiryDays.find(([expiry]) => {
+    const dte = (Date.parse(expiry) - Date.parse(tradeDate)) / (24 * 60 * MINUTE_MS);
+    return dte >= config.minDte && dte <= config.maxDte;
+  }) : undefined;
+  const regular = selected?.[1].filter(expiry => expiry.expiry && expiry.expiry !== "Monthly") ?? [];
+  const selectedBooks = regular.length ? regular : (selected?.[1] ?? []).filter(expiry => expiry.expiry === "Monthly");
+  const exp = config ? (selectedBooks.length === 1 ? selectedBooks : [])
+    : expiryDays.slice(0, 2).flatMap(([, candidates]) => candidates.length === 1 ? candidates : []);
   const spotPacket = stamp(capture.spot?.packetAt ?? null);
   const spotReceipt = stamp(capture.spot?.receivedAt ?? null);
   const spotClockVerified = [spotPacket, spotReceipt].every(Number.isFinite) &&
@@ -116,16 +148,20 @@ export function buildH1ReceiptClockShadow(target: object, market: ShadowMarket, 
     // Match H1's identity and fail closed on duplicate rows. Bound by contract
     // count in addition to distance so even a malformed chain cannot grow writes.
     return [e.ceStrikes, e.peStrikes].flatMap((legs, ix) => {
+      const expectedSide = ix === 0 ? "CE" : "PE";
+      if (config && expectedSide !== config.side) return [];
       const counts = new Map<string, number>();
       for (const leg of legs) {
         const id = `${leg.optionType}/${leg.strike}`;
         counts.set(id, (counts.get(id) ?? 0) + 1);
       }
-      return legs.filter(leg => Number.isFinite(leg.strike) && leg.strike > 0 && Math.abs(leg.strike - market.atmStrike) <= MAX_STRIKE_DISTANCE)
+      const maxDistance = config ? config.strikeStep * 5 : MAX_STRIKE_DISTANCE;
+      return legs.filter(leg => Number.isFinite(leg.strike) && leg.strike > 0 && Math.abs(leg.strike - market.atmStrike) <= maxDistance)
         .sort((a, b) => a.strike - b.strike).slice(0, 11).flatMap(leg => {
           const side = leg.optionType;
-          if (side !== (ix === 0 ? "CE" : "PE")) return [];
-          const evidence = capture.legs.get(key(expiry, leg.strike, side));
+          if (side !== expectedSide) return [];
+          const contract = key(expiry, leg.strike, side);
+          const evidence = config ? capture.masterV3Legs.get(`${e.expiry}/${contract}`) : capture.legs.get(contract);
           const lastTradeAt = evidence?.lastTradeAt ?? null;
           const legacy = premiumRecordStatus({ verdict: truthVerdict, quoteTimestamp: lastTradeAt, now: new Date(start),
             expiry, legExpiry: leg.expiryDate, strike: leg.strike, ltp: leg.lastPrice });
@@ -143,17 +179,53 @@ export function buildH1ReceiptClockShadow(target: object, market: ShadowMarket, 
           const packet = stamp(evidence?.packetAt ?? null);
           return [{ expiry, strike: leg.strike, side, bid, ask, ltp, iv: positive(leg.iv),
             packetAt: evidence?.packetAt ?? null, lastTradeAt, receivedAt: evidence?.receivedAt ?? null,
+            ...(config ? { bidQty: evidence?.bidQty ?? null, askQty: evidence?.askQty ?? null, lotSize: evidence?.lotSize ?? null } : {}),
             legacy, ...result, spotToOptionPacketGapMs: spotClockVerified && Number.isFinite(packet) ? Math.abs(packet - spotPacket) : null }];
         });
     });
   });
   return {
-    version: H1_RECEIPT_CLOCK_SHADOW, memoryKey: `NIFTY/${minuteBucket}`, tradeDate, minuteBucket,
+    version: config ? MASTER_V3_RECEIPT_CLOCK_SHADOW : H1_RECEIPT_CLOCK_SHADOW,
+    memoryKey: `${market.symbol}/${minuteBucket}`, tradeDate, minuteBucket,
+    ...(config ? { selectedExpiry: exp.length ? selected?.[0] : null, side: config.side } : {}),
     symbol: market.symbol, snapshotId: market.snapshotId, truthVerdict,
     collectionStartedAt: capture.startedAt, snapshotReadyAt: capture.readyAt,
     spot: { price: market.spot, pdh: positive(market.pdh), pdl: positive(market.pdl), vix: positive(market.vix), ...capture.spot, clockVerified: spotClockVerified },
     options,
   };
+}
+
+/** One exact paper-fill mark available to the recorder by the supplied cutoff. */
+export function masterV3ReceiptLegAt(
+  frame: NonNullable<ReturnType<typeof buildH1ReceiptClockShadow>>,
+  cutoffAt: string, expiry: string, strike: number, side: Side, action: "BUY" | "SELL",
+) {
+  const cutoff = stamp(cutoffAt), start = stamp(frame.collectionStartedAt), ready = stamp(frame.snapshotReadyAt);
+  const spot = stamp(frame.spot.packetAt ?? null);
+  const spotReceipt = stamp(frame.spot.receivedAt ?? null);
+  if (frame.version !== MASTER_V3_RECEIPT_CLOCK_SHADOW || frame.truthVerdict !== "TRUE" ||
+      frame.side !== side || frame.selectedExpiry !== expiry ||
+      ![cutoff, start, ready, spot, spotReceipt].every(Number.isFinite) ||
+      !frame.spot.clockVerified || cutoff < ready || spotReceipt < start || spotReceipt > ready ||
+      day(cutoff) !== frame.tradeDate || day(spot) !== frame.tradeDate ||
+      spot > ready || spot > spotReceipt + H1_RECEIPT_CLOCK_MAX_SKEW_MS ||
+      cutoff - spot > H1_RECEIPT_CLOCK_MAX_LAG_MS) return null;
+  const legs = frame.options.filter(leg => leg.expiry === expiry && leg.strike === strike && leg.side === side);
+  if (legs.length !== 1) return null;
+  const [leg] = legs;
+  const verified = classifyH1ReceiptClock(frame.collectionStartedAt, frame.snapshotReadyAt, leg, leg.legacy);
+  const packet = stamp(leg.packetAt), trade = stamp(leg.lastTradeAt);
+  const price = action === "BUY" ? leg.ask : leg.bid;
+  const quantity = action === "BUY" ? leg.askQty : leg.bidQty;
+  const lotSize = leg.lotSize;
+  if (leg.status !== "SHADOW_TIMING_ELIGIBLE" || verified.status !== leg.status ||
+      verified.usableAt !== leg.usableAt || stamp(verified.usableAt) > cutoff ||
+      Math.abs(packet - spot) > MAX_SPOT_OPTION_PACKET_GAP_MS ||
+      cutoff - Math.min(packet, trade) > H1_RECEIPT_CLOCK_MAX_LAG_MS ||
+      leg.bid == null || leg.ask == null || !positive(leg.bid) || !positive(leg.ask) || leg.ask < leg.bid ||
+      price == null || !positive(price) || quantity == null || lotSize == null ||
+      !Number.isSafeInteger(quantity) || !Number.isSafeInteger(lotSize) || lotSize <= 0 || quantity < lotSize) return null;
+  return { price, quantity, lotSize, packetAt: leg.packetAt, receivedAt: leg.receivedAt, cutoffAt };
 }
 
 /**

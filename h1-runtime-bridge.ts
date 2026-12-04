@@ -273,11 +273,13 @@ export async function recordH1FromRuntimeSnapshot(
     const warnShadow = (err: unknown) => {
       console.warn("[H1_RECEIPT_CLOCK_SHADOW] capture failed:", err instanceof Error ? err.message : err);
     };
-    try {
-      const shadow = buildH1ReceiptClockShadow(raw, market, truthVerdict);
-      if (shadow) void dbSaveResearchMemoryOnce(shadow).catch(warnShadow);
-    } catch (err) {
-      warnShadow(err);
+    for (const masterV3 of [false, true]) {
+      try {
+        const shadow = buildH1ReceiptClockShadow(raw, market, truthVerdict, masterV3);
+        if (shadow) void dbSaveResearchMemoryOnce(shadow).catch(warnShadow);
+      } catch (err) {
+        warnShadow(err);
+      }
     }
   }
 

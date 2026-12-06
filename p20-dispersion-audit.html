@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="or">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BANKNIFTY P20 Audit · OptionPilot Pro</title>
+<style>
+:root{color-scheme:dark;background:#090f19;color:#edf5fc;font:16px/1.55 system-ui,sans-serif}
+body{max-width:1050px;margin:auto;padding:clamp(16px,4vw,40px)}
+a{color:#7dd3fc} h1{margin:.25em 0} h2{font-size:1.2rem;margin-top:1.65rem}
+p{max-width:75ch} .muted{color:#b8c7d8} .status{font-weight:700;color:#7dd3fc}
+.controls{background:#101d2c;border:1px solid #2e4358;padding:16px;border-radius:12px}
+label{display:block;margin-top:10px} input{max-width:100%;font:inherit}
+button{margin-top:10px;padding:8px 16px;background:#86edda;color:#092622;font:inherit;font-weight:700;border:0;border-radius:7px;cursor:pointer}
+button:disabled{opacity:.6} .scroll{overflow:auto}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;white-space:nowrap}
+td,th{padding:8px 12px;border-bottom:1px solid #2e4358;text-align:right}
+td:first-child,th:first-child{text-align:left} th{color:#b8c7d8}
+summary{cursor:pointer;color:#7dd3fc;margin-top:14px}
+</style>
+</head>
+<body>
+<a href="/quant-v5">OptionPilot Pro dashboard</a>
+<h1>BANKNIFTY P20 audit</h1>
+<p class="status">Historical research · ଐତିହାସିକ ତଥ୍ୟ</p>
+<p>P20 ଗତ ୫ sessionରେ ଚାରିଟି indexର return ପରସ୍ପରଠାରୁ କେତେ ଅଲଗା ଥିଲା ମାପେ। BANKNIFTY CEର ଦିଗ ଜାଣିବା ପାଇଁ spot ଓ premium data ଅଲଗା ଦେଖନ୍ତୁ।</p>
+<form class="controls" id="audit-form">
+  <label for="sources"><strong>୭ଟି ମୂଳ CSV ବାଛନ୍ତୁ</strong></label>
+  <p class="muted">Files ଆପଣଙ୍କ browserରେ ରହିବ। ହିସାବ ପାଇଁ serverକୁ କୌଣସି file ପଠାଯାଏ ନାହିଁ।</p>
+  <input id="sources" type="file" accept=".csv,text/csv" multiple required>
+  <details>
+    <summary>CSV ନାମ ଓ ଆବଶ୍ୟକ columns</summary>
+    <ul>
+      <li>NIFTY50.csv, NEXT50.csv, MIDCAP150.csv, SMALLCAP250.csv — Date, Close</li>
+      <li>SENSEX_Dynamic_V2_AllTrades.csv — variant, t_entry_epoch, t_exit_epoch, pnl_real_1L</li>
+      <li>NIFTY_CE_V3_Redesign_AllTrades.csv — mode, t_entry_epoch, t_exit_epoch, pnl_real_1L</li>
+      <li>BNF_5D_Swing_V2_Trades.csv — variant, eod_signal_date, entry_date, exit_date, net_pnl</li>
+    </ul>
+  </details>
+  <button id="run" type="submit">Run audit</button>
+</form>
+<p id="status" role="status" aria-live="polite"></p>
+<div id="report"></div>
+<script>
+'use strict';
+
+const indexFiles = ['NIFTY50.csv', 'NEXT50.csv', 'MIDCAP150.csv', 'SMALLCAP250.csv'];
+const coreFiles = [
+  ['SENSEX_Dynamic_V2_AllTrades.csv', 'variant', 'SX_CE_RUN_SL10'],
+  ['NIFTY_CE_V3_Redesign_AllTrades.csv', 'mode', 'PE_V3_FIXED_GAP'],
+];
+const swingFile = 'BNF_5D_Swing_V2_Trades.csv';
+const requiredFiles = [...indexFiles, ...coreFiles.map(([file]) => file), swingFile];
+const months = ['jan','feb','mar','apr','may','jun','jul','aug','sep','oct','nov','dec'];
+
+function readCsv(contents, file, required) {
+  const rows = [];
+  let row = [], value = '', quoted = false, closed = false;
+  const cell = () => { row.push(value.trim()); value = ''; closed = false; };
+  const line = () => { cell(); if (row.some(Boolean)) rows.push(row); row = []; };
+  const data = contents.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  for (let i = 0; i < data.length; i++) {
+    const chr = data[i];
+    if (quoted) {
+      if (chr === '"' && data[i + 1] === '"') { value += '"'; i++; }
+      else if (chr === '"') { quoted = false; closed = true; }
+      else value += chr;
+    } else if (chr === ',') cell();
+    else if (chr === '\n') line();
+    else if (chr === '"' && !closed && !value.trim()) quoted = true;
+    else if (chr === '"' || (closed && chr.trim())) throw new Error(file + ' has an invalid quoted CSV field');
+    else value += chr;
+  }
+  if (quoted) throw new Error(file + ' has an unclosed CSV field');
+  if (value || row.length || closed) line();
+  const header = rows.shift()?.map(name => name.toLowerCase()) ?? [];
+  if (new Set(header).size !== header.length) throw new Error(file + ' has duplicate column names');
+  const missing = required.filter(name => !header.includes(name));
+  if (missing.length) throw new Error(file + ' is missing ' + missing.join(', '));
+  return rows.map((fields, i) => {
+    if (fields.length !== header.length) throw new Error(file + ' has an invalid row width at data row ' + (i + 1));
+    return Object.fromEntries(header.map((name, c) => [name, fields[c]]));
+  });
+}
+
+function dateKey(value, field) {
+  let year, month, day;
+  const iso = /^(\d{4})-(\d{2})-(\d{2})(?:[ T]00:00(?::00(?:\.0+)?)?)?$/.exec(value);
+  const named = /^(\d{1,2})[ -]([a-z]{3,9})[ -](\d{4})$/i.exec(value);
+  const dmy = /^(\d{1,2})([/-])(\d{1,2})\2(\d{4})$/.exec(value);
+  if (iso) [, year, month, day] = iso;
+  else if (named) { [, day, month, year] = named; month = months.indexOf(month.slice(0, 3).toLowerCase()) + 1; }
+  else if (dmy) [, day, , month, year] = dmy;
+  else throw new Error(field + ' contains an unsupported date');
+  const key = [year, String(month).padStart(2, '0'), String(day).padStart(2, '0')].join('-');
+  const parsed = new Date(key + 'T00:00:00Z');
+  if (!Number.isFinite(+parsed) || parsed.toISOString().slice(0, 10) !== key) {
+    throw new Error(field + ' contains an invalid calendar date');
+  }
+  return key;
+}
+
+function number(value, field) {
+  const parsed = Number(value.replace(/,/g, ''));
+  if (!value || !Number.isFinite(parsed)) throw new Error(field + ' contains a missing or invalid number');
+  return parsed;
+}
+
+function epoch(value, field) {
+  const raw = number(value, field);
+  const seconds = raw >= 1e12 ? raw / 1000 : raw;
+  if (seconds < 946684800 || seconds >= 4102444800) throw new Error(field + ' is outside the supported epoch range');
+  return seconds;
+}
+
+function istDay(seconds) {
+  return new Date((seconds + 19800) * 1000).toISOString().slice(0, 10);
+}
+
+function quantile(sorted, q) {
+  const index = (sorted.length - 1) * q;
+  const lower = Math.floor(index);
+  return sorted[lower] + (sorted[Math.ceil(index)] - sorted[lower]) * (index - lower);
+}
+
+function dispersion(files) {
+  const series = indexFiles.map(file => {
+    const closes = new Map();
+    for (const row of readCsv(files[file], file, ['date', 'close'])) {
+      const date = dateKey(row.date, file + ' Date');
+      const close = number(row.close, file + ' Close');
+      if (close <= 0) throw new Error(file + ' has a nonpositive close');
+      if (closes.has(date) && closes.get(date) !== close) throw new Error(file + ' has conflicting closes on ' + date);
+      closes.set(date, close);
+    }
+    return closes;
+  });
+  const dates = [...new Set(series.flatMap(close => [...close.keys()]))].sort();
+  const panel = new Map(), window = [], history = [];
+  let previous, lastCommon = null, ignored = 0;
+  for (const day of dates) {
+    const current = series.map(close => close.get(day));
+    if (current.includes(undefined)) {
+      ignored++;
+      previous = undefined;
+      window.length = 0;
+      continue;
+    }
+    lastCommon = day;
+    if (previous) {
+      const returns = current.map((close, i) => close / previous[i] - 1);
+      const avg = returns.reduce((a, b) => a + b, 0) / returns.length;
+      window.push(Math.sqrt(returns.reduce((acc, ret) => acc + (ret - avg) ** 2, 0) / (returns.length - 1)));
+      if (window.length > 5) window.shift();
+      if (window.length === 5) {
+        const value = window.reduce((a, b) => a + b, 0) / 5;
+        const prior = history.length >= 120 ? quantile(history, 0.20) : null;
+        const slot = history.findIndex(item => item > value);
+        history.splice(slot < 0 ? history.length : slot, 0, value);
+        if (history.length >= 120) panel.set(day, { value, p20: quantile(history, 0.20), prior });
+      }
+    }
+    previous = current;
+  }
+  return { panel, lastCommon, ignored };
+}
+
+function coreTrades(files) {
+  const candidates = coreFiles.flatMap(([file, column, variant]) => {
+    const rows = readCsv(files[file], file, [column, 't_entry_epoch', 't_exit_epoch', 'pnl_real_1l'])
+      .filter(row => row[column] === variant);
+    if (!rows.length) throw new Error(file + ' has no rows for ' + variant);
+    return rows.map(row => {
+      const entry = epoch(row.t_entry_epoch, file + ' t_entry_epoch');
+      const exit = epoch(row.t_exit_epoch, file + ' t_exit_epoch');
+      if (exit <= entry) throw new Error(file + ' has an exit before or at entry');
+      return { variant, entry, exit, entryDay: istDay(entry), exitDay: istDay(exit),
+        pnl: number(row.pnl_real_1l, file + ' pnl_real_1L') };
+    });
+  }).sort((a, b) => a.entry - b.entry || a.exit - b.exit);
+  const locked = [];
+  let exit = -Infinity;
+  for (const trade of candidates) {
+    if (trade.entry >= exit) { locked.push(trade); exit = trade.exit; }
+  }
+  return { locked, skipped: candidates.length - locked.length };
+}
+
+function swingTrades(files, panel) {
+  const rows = readCsv(files[swingFile], swingFile,
+    ['variant', 'eod_signal_date', 'entry_date', 'exit_date', 'net_pnl'])
+    .filter(row => row.variant === '6_Primary_ATM_CE_16DTE');
+  if (!rows.length) throw new Error(swingFile + ' has no rows for 6_Primary_ATM_CE_16DTE');
+  const keys = new Set();
+  return rows.map(row => {
+    const signal = dateKey(row.eod_signal_date, 'BNF eod_signal_date');
+    const entryDay = dateKey(row.entry_date, 'BNF entry_date');
+    const exitDay = dateKey(row.exit_date, 'BNF exit_date');
+    if (entryDay <= signal || exitDay <= entryDay) throw new Error('BNF chronology failed on ' + signal + ' (signal < entry < exit required)');
+    const key = [signal, entryDay, exitDay].join('/');
+    if (keys.has(key)) throw new Error('Duplicate selected BNF trade for ' + key);
+    keys.add(key);
+    const regime = panel.get(signal);
+    const pnl = number(row.net_pnl, 'BNF net_pnl');
+    return { signal, entryDay, exitDay, pnl, regime,
+      status: !regime ? 'UNMATCHED' : regime.value > regime.p20 ? 'PASS' : 'VETO' };
+  }).sort((a, b) => a.signal.localeCompare(b.signal));
+}
+
+function metrics(trades) {
+  if (!trades.length) return { count: 0 };
+  let profit = 0, loss = 0, wins = 0, equity = 0, peak = 0, dd = 0;
+  const sessions = new Map();
+  const winners = [];
+  for (const { exitDay, pnl } of trades) {
+    if (pnl > 0) { profit += pnl; wins++; winners.push(pnl); }
+    else loss -= pnl;
+    sessions.set(exitDay, (sessions.get(exitDay) ?? 0) + pnl);
+  }
+  for (const day of [...sessions.keys()].sort()) {
+    equity += sessions.get(day);
+    peak = Math.max(peak, equity);
+    dd = Math.min(dd, equity - peak);
+  }
+  const net = profit - loss;
+  const top = winners.sort((a, b) => b - a).slice(0, 2).reduce((a, b) => a + b, 0);
+  return { count: trades.length, net, average: net / trades.length, wins: 100 * wins / trades.length,
+    pf: loss ? profit / loss : profit ? Infinity : null, dd, exTopTwo: net - top };
+}
+
+function audit(files) {
+  const { panel, lastCommon, ignored } = dispersion(files);
+  const { locked, skipped } = coreTrades(files);
+  const bnf = swingTrades(files, panel);
+  const matched = bnf.filter(trade => trade.status !== 'UNMATCHED');
+  const groups = Object.fromEntries(['PASS','VETO','UNMATCHED'].map(status =>
+    [status, bnf.filter(trade => trade.status === status)]));
+  const start = locked[0].entryDay;
+  const end = locked.at(-1).exitDay;
+  const inWindow = trade => trade.signal >= start && trade.exitDay <= end;
+  const windowSwing = bnf.filter(inWindow);
+  const windowMatched = matched.filter(inWindow);
+  const windowPassed = groups.PASS.filter(inWindow);
+  const commonThreshold = matched.filter(trade => trade.regime.prior !== null);
+  return {
+    lastCommon, cutoff: [...panel.keys()].at(-1), ignored, skipped, bnf, start, end, groups,
+    commonThresholdCount: commonThreshold.length,
+    thresholdFlips: commonThreshold.filter(({ regime }) => (regime.value > regime.p20) !== (regime.value > regime.prior)).length,
+    overlap: windowSwing.filter(swing => locked.some(core => core.entryDay <= swing.exitDay && core.exitDay >= swing.entryDay)).length,
+    historical: [
+      ['BNF · All', metrics(bnf)],
+      ['BNF · Matched baseline', metrics(matched)],
+      ['BNF · PASS', metrics(groups.PASS)],
+      ['BNF · VETO', metrics(groups.VETO)],
+      ['BNF · UNMATCHED', metrics(groups.UNMATCHED)],
+    ],
+    shared: [
+      ['Master V3', metrics(locked)],
+      ['BNF · All', metrics(windowSwing)],
+      ['BNF · UNMATCHED', metrics(windowSwing.filter(trade => trade.status === 'UNMATCHED'))],
+      ['Master V3 + BNF · All', metrics([...locked, ...windowSwing])],
+      ['Master V3 + BNF · Matched baseline', windowMatched.length ? metrics([...locked, ...windowMatched]) : null],
+      ['Master V3 + BNF · PASS', windowMatched.length ? metrics([...locked, ...windowPassed]) : null],
+    ],
+  };
+}
+
+const output = document.getElementById('report');
+const status = document.getElementById('status');
+const form = document.getElementById('audit-form');
+const run = document.getElementById('run');
+const fmt = Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 });
+const format = value => value === Infinity ? '∞' : value == null ? '—' : fmt.format(value);
+const pct = value => value == null ? '—' : format(value * 100) + '%';
+
+function add(parent, tag, text) {
+  const item = document.createElement(tag);
+  if (text !== undefined) item.textContent = text;
+  parent.append(item);
+  return item;
+}
+
+function table(parent, headers, rows) {
+  const scroller = add(parent, 'div');
+  scroller.className = 'scroll';
+  scroller.tabIndex = 0;
+  scroller.setAttribute('aria-label', headers[0] + ' results');
+  const element = add(scroller, 'table');
+  const head = add(add(element, 'thead'), 'tr');
+  for (const header of headers) add(head, 'th', header).scope = 'col';
+  const body = add(element, 'tbody');
+  for (const values of rows) {
+    const row = add(body, 'tr');
+    for (const [i, value] of values.entries()) {
+      const cell = add(row, i === 0 ? 'th' : 'td', value);
+      if (i === 0) cell.scope = 'row';
+    }
+  }
+}
+
+function scorecard(title, rows) {
+  add(output, 'h2', title);
+  table(output, ['Strategy', 'Trades', 'Win %', 'Net ₹', 'Avg ₹', 'PF', 'Daily MaxDD ₹', 'Net excl. top 2 wins ₹'],
+    rows.map(([label, values]) => [label, format(values?.count), format(values?.wins),
+      format(values?.net), format(values?.average), format(values?.pf), format(values?.dd), format(values?.exTopTwo)]));
+}
+
+function render(result) {
+  const { groups, bnf, shared } = result;
+  const matchCount = groups.PASS.length + groups.VETO.length;
+  status.textContent = 'Audit complete · ' + matchCount + '/' + bnf.length + ' BNF signals matched';
+  add(output, 'p', 'Last common close ' + (result.lastCommon ?? '—') + ' · Last usable P20 ' +
+    (result.cutoff ?? '—') + ' · Incomplete index dates ' + result.ignored + ' · Core overlap exclusions ' + result.skipped);
+  const veto = result.historical.find(([label]) => label === 'BNF · VETO')[1];
+  if (veto.count) add(output, 'p', 'ବାଦ ହୋଇଥିବା BNF tradesର net ₹' + format(veto.net) +
+    '। Matched sampleରେ P20 filterର net ପ୍ରଭାବ ₹' + format(-veto.net) + '।');
+  else add(output, 'p', matchCount ? 'Matched sampleରେ P20 କୌଣସି trade ବାଦ ଦେଇନି।' : 'P20 ପାଇଁ exact-date matches ମିଳିଲା ନାହିଁ।');
+  scorecard('BANKNIFTY · Full history', result.historical);
+  scorecard('Shared window · ' + result.start + ' to ' + result.end, shared);
+  add(output, 'p', 'Same-close P20 ବଦଳରେ previous-session threshold ନେଲେ ' + result.thresholdFlips + '/' +
+    result.commonThresholdCount + ' comparable classifications ବଦଳିଲା। Shared windowରେ ' + result.overlap +
+    ' BNF positionsର dates ସହ core trade dates overlap କଲା।');
+  add(output, 'p', 'P&L CSVରେ ଥିବା units ଅନୁସାରେ ଦେଖାଯାଇଛି। Combined comparison ପାଇଁ ସମାନ lot/cost basis ଦରକାର। Daily MaxDD exit-date net P&L ଉପରେ ଆଧାରିତ। Open-position risk ପାଇଁ mark-to-market data ଦରକାର।');
+  const detail = add(output, 'details');
+  add(detail, 'summary', 'Trade-level P20 audit');
+  table(detail, ['EOD signal', 'Entry', 'Exit', 'P20 status', 'Dispersion', 'Threshold', 'Net ₹'],
+    bnf.map(trade => [trade.signal, trade.entryDay, trade.exitDay, trade.status,
+      pct(trade.regime?.value), pct(trade.regime?.p20), format(trade.pnl)]));
+}
+
+form.addEventListener('submit', async event => {
+  event.preventDefault();
+  run.disabled = true;
+  output.replaceChildren();
+  status.textContent = 'Reading CSVs…';
+  try {
+    const selected = [...document.getElementById('sources').files];
+    const names = selected.map(file => file.name.toLowerCase());
+    const missing = requiredFiles.filter(name => !names.includes(name.toLowerCase()));
+    if (missing.length) throw new Error('Missing CSV: ' + missing.join(', '));
+    if (selected.length !== requiredFiles.length || new Set(names).size !== names.length) {
+      throw new Error('Choose exactly one copy of each required CSV.');
+    }
+    const inputs = await Promise.all(requiredFiles.map(async name =>
+      [name, await selected[names.indexOf(name.toLowerCase())].text()]));
+    render(audit(Object.fromEntries(inputs)));
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    run.disabled = false;
+  }
+});
+</script>
+</body>
+</html>

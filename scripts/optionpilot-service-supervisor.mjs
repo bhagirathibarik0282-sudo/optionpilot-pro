@@ -124,6 +124,23 @@ const server = http.createServer(async (request, response) => {
   }
   if (await controlPanel(request, response)) return;
   const path = new URL(request.url || '/', 'http://localhost').pathname;
+  if (path === '/research/p20-dispersion' || path === '/research/p20-dispersion/') {
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      response.setHeader('Allow', 'GET, HEAD');
+      return reply(response, 405, { error: 'METHOD_NOT_ALLOWED' });
+    }
+    try {
+      const html = readFileSync(new URL('../p20-dispersion-audit.html', import.meta.url), 'utf8');
+      response.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
+      });
+      response.end(request.method === 'HEAD' ? undefined : html);
+    } catch { reply(response, 503, { error: 'P20_AUDIT_UNAVAILABLE' }); }
+    return;
+  }
   // Isolated v5 display-only page. No archive data embedded, no runtime activation.
   if (path === '/quant-v5' || path === '/quant-v5/') {
     if (request.method !== 'GET' && request.method !== 'HEAD') return reply(response, 405, { error: 'METHOD_NOT_ALLOWED' });

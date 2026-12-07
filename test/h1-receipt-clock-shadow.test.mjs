@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { stripTypeScriptTypes } from 'node:module';
 import vm from 'node:vm';
 import test from 'node:test';
@@ -353,7 +356,7 @@ test('cached V3 Shadow book keeps exact identity, depth and actual cutoff', () =
 });
 
 
-test('EOD validates the archived exact websocket book independently of the REST marks', () => {
+test('EOD validates the archived exact websocket book independently of the REST marks', t => {
   const frames = ['NIFTY', 'SENSEX'].map(symbol => {
     const { m, side, strike, lotSize } = masterFixture(symbol);
     const frame = buildH1ReceiptClockShadow(m, m, 'TRUE', true);
@@ -384,4 +387,23 @@ test('EOD validates the archived exact websocket book independently of the REST 
     tamper(cache, cache.marks[0]);
     assert.equal(auditMasterV3Receipts(damaged).websocketDepthEvidenceBothIndices, false);
   }
+
+  const directory = mkdtempSync(join(tmpdir(), 'master-v3-depth-audit-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const archivePath = join(directory, 'eod.json');
+  const sensex = archive.researchMemories[1];
+  const run = (...options) => spawnSync(process.execPath, [
+    ...process.execArgv, 'scripts/master-v3-receipt-audit.mjs', archivePath, ...options,
+  ], { encoding: 'utf8' });
+
+  writeFileSync(archivePath, JSON.stringify({ tradingDate: tradeDate, researchMemories: [sensex] }));
+  const sensexOnly = run('--websocket-depth', '--index', 'SENSEX');
+  assert.equal(sensexOnly.status, 0, sensexOnly.stderr);
+  assert.deepEqual(JSON.parse(sensexOnly.stdout).websocketDepthCheck, { index: 'SENSEX', passed: true });
+  assert.equal(run('--websocket-depth').status, 1);
+  assert.equal(run('--websocket-depth', '--index', 'NIFTY').status, 1);
+  assert.match(run('--index', 'SENSEX').stderr, /Usage:/);
+
+  writeFileSync(archivePath, JSON.stringify({ tradingDate: tradeDate, researchMemories: [sensex, sensex] }));
+  assert.equal(run('--websocket-depth', '--index', 'SENSEX').status, 1);
 });

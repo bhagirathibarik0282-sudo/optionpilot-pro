@@ -14,7 +14,7 @@ const MAX_STRIKE_DISTANCE = 250;
 const MAX_SPOT_OPTION_PACKET_GAP_MS = 15_000;
 const NIFTY_C3_LEG = { minDte: 3, maxDte: 7, side: "CE", strikeStep: 50 } as const;
 const MASTER_V3_LEGS = {
-  NIFTY: { minDte: 4, maxDte: 7, side: "PE", strikeStep: 50 },
+  NIFTY: { minDte: 3, maxDte: 7, side: "PE", strikeStep: 50 },
   SENSEX: { minDte: 3, maxDte: 8, side: "CE", strikeStep: 100 },
 } as const;
 

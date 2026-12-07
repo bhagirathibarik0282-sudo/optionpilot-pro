@@ -351,3 +351,37 @@ test('cached V3 Shadow book keeps exact identity, depth and actual cutoff', () =
   store.ingest([cached()], '2026-12-03T06:33:18.500Z');
   assert.equal(store.masterV3DepthAt('NIFTY', ready, [contract]).marks.length, 0);
 });
+
+
+test('EOD validates the archived exact websocket book independently of the REST marks', () => {
+  const frames = ['NIFTY', 'SENSEX'].map(symbol => {
+    const { m, side, strike, lotSize } = masterFixture(symbol);
+    const frame = buildH1ReceiptClockShadow(m, m, 'TRUE', true);
+    const at = '2026-12-03T06:33:12.000Z';
+    frame.websocketDepthAtReady = {
+      source: 'KITE_WEBSOCKET_FULL', cutoffAt: frame.snapshotReadyAt, requestedContracts: 1,
+      spot: {price: strike, observedAt: at, receivedAt: at},
+      marks: [{source: 'LIVE_RUNTIME_EXACT', instrumentToken: 2, symbol, expiryDate: expiry,
+        strike, side, observedAt: at, receivedAt: at, bid: 150, ask: 152,
+        lotQuantity: lotSize, bidQty: lotSize, askQty: lotSize}],
+    };
+    return frame;
+  });
+  const archive = {tradingDate: tradeDate, researchMemories: frames.map(payload => ({kind: payload.version, payload}))};
+  const result = auditMasterV3Receipts(archive);
+  assert.equal(result.websocketDepthEvidenceBothIndices, true);
+  assert.equal(result.byIndex.NIFTY.websocketDepth.validMarks, 1);
+  for (const tamper of [
+    (cache, mark) => { mark.receivedAt = '2026-12-03T06:33:18.401Z'; },
+    (cache, mark) => { mark.expiryDate = '2026-12-09'; },
+    (cache, mark) => { mark.bidQty--; },
+    (cache, mark) => { cache.marks.push({...mark}); },
+    (cache, mark) => { cache.cutoffAt = '2026-12-03T06:33:18.399Z'; },
+    (cache, mark) => { cache.spot.observedAt = '2026-12-03T06:32:45.000Z'; },
+  ]) {
+    const damaged = structuredClone(archive);
+    const cache = damaged.researchMemories[0].payload.websocketDepthAtReady;
+    tamper(cache, cache.marks[0]);
+    assert.equal(auditMasterV3Receipts(damaged).websocketDepthEvidenceBothIndices, false);
+  }
+});

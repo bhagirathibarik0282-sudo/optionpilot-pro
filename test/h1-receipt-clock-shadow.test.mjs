@@ -97,7 +97,7 @@ test('one-session capture does not write after market close or after midnight', 
   }
 });
 
-function masterFixture(symbol, { depth = 65, pilotDate = tradeDate } = {}) {
+function masterFixture(symbol, { depth = 65, pilotDate = tradeDate, optionExpiry = expiry } = {}) {
   const side = symbol === 'NIFTY' ? 'PE' : 'CE';
   const strike = symbol === 'NIFTY' ? 25550 : 84000;
   const lotSize = symbol === 'NIFTY' ? 65 : 20;
@@ -107,12 +107,12 @@ function masterFixture(symbol, { depth = 65, pilotDate = tradeDate } = {}) {
     peStrikes: [makeLeg('PE', { strike, expiryDate: date, bid })],
   });
   const m = fixture({ symbol, atmStrike: strike, spot: strike, expiries: [
-    book('Current Expiry', tradeDate), book('Next Expiry', expiry), book('Monthly', expiry, 140),
+    book('Current Expiry', tradeDate), book('Next Expiry', optionExpiry), book('Monthly', optionExpiry, 140),
   ] });
   startH1ReceiptClockPilot(m, symbol, start, undefined, pilotDate);
   captureH1SpotReceipt(m, "2026-12-03T06:32:40.000Z", "2026-12-03T06:32:39.000Z");
-  captureH1OptionReceipt(m, expiry, strike, side, { ...proof, lotSize, askQty: depth, bidQty: lotSize }, 'Next Expiry');
-  captureH1OptionReceipt(m, expiry, strike, side, { ...proof, lotSize, askQty: 0, bidQty: 0 }, 'Monthly');
+  captureH1OptionReceipt(m, optionExpiry, strike, side, { ...proof, lotSize, askQty: depth, bidQty: lotSize }, 'Next Expiry');
+  captureH1OptionReceipt(m, optionExpiry, strike, side, { ...proof, lotSize, askQty: 0, bidQty: 0 }, 'Monthly');
   sealH1ReceiptClockPilot(m, ready);
   return { m, side, strike, lotSize };
 }
@@ -136,6 +136,20 @@ test('Master V3 capture is date-gated per index and uses the exact eligible expi
   for (const { m } of [masterFixture('BANKNIFTY'), masterFixture('NIFTY', { pilotDate: '2026-12-02' })]) {
     assert.equal(hasH1ReceiptClockPilot(m), false);
     assert.equal(buildH1ReceiptClockShadow(m, m, 'TRUE', true), null);
+  }
+});
+
+test('Master V3 NIFTY PE accepts 3–7 calendar DTE only', () => {
+  for (const [optionExpiry, eligible] of [
+    ['2026-12-05', false],
+    ['2026-12-06', true],
+    ['2026-12-10', true],
+    ['2026-12-11', false],
+  ]) {
+    const { m, side, strike } = masterFixture('NIFTY', { optionExpiry });
+    const frame = buildH1ReceiptClockShadow(m, m, 'TRUE', true);
+    assert.equal(frame.selectedExpiry, eligible ? optionExpiry : null);
+    assert.equal(masterV3ReceiptLegAt(frame, ready, optionExpiry, strike, side, 'BUY')?.price, eligible ? 152 : undefined);
   }
 });
 

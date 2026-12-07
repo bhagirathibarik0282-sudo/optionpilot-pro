@@ -32,6 +32,17 @@ def fmt_ist(ep: float) -> str:
     return datetime.fromtimestamp(ep, IST).strftime("%H:%M:%S")
 
 
+def quote_is_fresh(exchange_epoch: float | None, received_epoch: float | None, cutoff: float) -> bool:
+    if exchange_epoch is None or received_epoch is None:
+        return False
+    return (
+        math.isfinite(exchange_epoch)
+        and math.isfinite(received_epoch)
+        and abs(cutoff - exchange_epoch) <= MAX_QUOTE_AGE_SEC
+        and 0 <= cutoff - received_epoch <= MAX_QUOTE_AGE_SEC
+    )
+
+
 class Causal5mEngine:
     """Builds causal 5-minute bars from live KiteTicker ticks (zero historical API add-on needed)."""
 
@@ -39,7 +50,9 @@ class Causal5mEngine:
         self.pdc = dict(pdc_map)
         self.cur_bucket: int | None = None
         self.cur_bars: dict[str, dict[str, float]] = {}
-        self.closed_closes: dict[str, list[float]] = collections.defaultdict(list)
+        self.closed_closes: dict[str, collections.deque[tuple[float, float]]] = collections.defaultdict(
+            lambda: collections.deque(maxlen=4)
+        )
         self.day_high: dict[str, float] = {}
         self.day_low: dict[str, float] = {}
         self.latest_signals = {
@@ -49,10 +62,12 @@ class Causal5mEngine:
             "last_bar_close_ep": 0.0,
         }
 
-    def on_tick(self, sym: str, ltp: float, ts_epoch: float) -> bool:
-        if ltp <= 0 or sym not in self.pdc:
+    def on_tick(self, sym: str, ltp: float, ts_epoch: float, exchange_epoch: float) -> bool:
+        if not math.isfinite(ltp) or ltp <= 0 or sym not in self.pdc or hm_ist(ts_epoch) < 915:
             return False
         bucket = int(ts_epoch // 300) * 300
+        if self.cur_bucket is not None and bucket < self.cur_bucket:
+            return False
         flushed = False
         if self.cur_bucket is not None and bucket > self.cur_bucket:
             self._finalize_bucket(self.cur_bucket + 300)
@@ -60,23 +75,39 @@ class Causal5mEngine:
         self.cur_bucket = bucket
         b = self.cur_bars.get(sym)
         if b is None:
-            self.cur_bars[sym] = {"high": ltp, "low": ltp, "close": ltp}
+            self.cur_bars[sym] = {"high": ltp, "low": ltp, "close": ltp, "close_exchange_epoch": exchange_epoch}
         else:
             b["high"] = max(b["high"], ltp)
             b["low"] = min(b["low"], ltp)
-            b["close"] = ltp
+            if exchange_epoch >= b["close_exchange_epoch"]:
+                b["close"] = ltp
+                b["close_exchange_epoch"] = exchange_epoch
         return flushed
 
     def _finalize_bucket(self, bar_close_ep: float) -> None:
         for sym, b in self.cur_bars.items():
-            self.closed_closes[sym].append(b["close"])
+            self.closed_closes[sym].append((bar_close_ep, b["close"]))
             self.day_high[sym] = max(self.day_high.get(sym, b["high"]), b["high"])
             self.day_low[sym] = min(self.day_low.get(sym, b["low"]), b["low"])
         self.cur_bars.clear()
 
+        expected_closes = tuple(bar_close_ep - k * 300 for k in (3, 2, 1, 0))
+
+        def current_closes(symbol: str) -> list[float]:
+            rows = self.closed_closes.get(symbol, ())
+            if tuple(ts for ts, _ in rows) != expected_closes:
+                return []
+            return [close for _, close in rows]
+
+        self.latest_signals = {
+            "nifty_bull": "OTHER",
+            "nifty_bear": "OTHER",
+            "sensex_bull": "OTHER",
+            "last_bar_close_ep": bar_close_ep,
+        }
         sec_up = sec_n = 0
         for s in SECTOR_INDICES:
-            cl = self.closed_closes.get(s, [])
+            cl = current_closes(s)
             pdc = self.pdc.get(s)
             if len(cl) >= 4 and pdc and pdc > 0:
                 ret = (cl[-1] - pdc) / pdc * 100.0
@@ -84,24 +115,27 @@ class Causal5mEngine:
                 sec_n += 1
                 if ret > 0 or slp > 0.05:
                     sec_up += 1
-        sb = (sec_up / sec_n) if sec_n >= 2 else math.nan
+        if sec_n < 2:
+            return
+        sb = sec_up / sec_n
 
         def calc_agg(weights: dict[str, float]):
             w_ret = w_slp = w_low = w_hi = w_tot = 0.0
             for tk, wt in weights.items():
-                cl = self.closed_closes.get(tk, [])
+                cl = current_closes(tk)
                 pdc = self.pdc.get(tk)
-                if len(cl) >= 4 and pdc and pdc > 0:
-                    c_now = cl[-1]
-                    ret = (c_now - pdc) / pdc * 100.0
-                    slp = (c_now - cl[-4]) / cl[-4] * 100.0
-                    off_l = (c_now - self.day_low[tk]) / self.day_low[tk] * 100.0
-                    off_h = (self.day_high[tk] - c_now) / self.day_high[tk] * 100.0
-                    w_ret += wt * ret
-                    w_slp += wt * slp
-                    w_low += wt * off_l
-                    w_hi += wt * off_h
-                    w_tot += wt
+                if not cl or not pdc or not math.isfinite(pdc) or pdc <= 0:
+                    return None
+                c_now = cl[-1]
+                ret = (c_now - pdc) / pdc * 100.0
+                slp = (c_now - cl[-4]) / cl[-4] * 100.0
+                off_l = (c_now - self.day_low[tk]) / self.day_low[tk] * 100.0
+                off_h = (self.day_high[tk] - c_now) / self.day_high[tk] * 100.0
+                w_ret += wt * ret
+                w_slp += wt * slp
+                w_low += wt * off_l
+                w_hi += wt * off_h
+                w_tot += wt
             if w_tot <= 0.25:
                 return None
             return w_ret / w_tot, w_slp / w_tot, w_low / w_tot, w_hi / w_tot
@@ -109,14 +143,14 @@ class Causal5mEngine:
         nf = calc_agg(NIFTY_HW_WEIGHTS)
         if nf:
             ret, slp, off_l, off_h = nf
-            if ret > 0.15 and slp > 0.05 and (math.isnan(sb) or sb >= 0.60):
+            if ret > 0.15 and slp > 0.05 and sb >= 0.60:
                 self.latest_signals["nifty_bull"] = "CAUSAL_RISE"
             elif off_l >= 0.15 and slp > 0.08:
                 self.latest_signals["nifty_bull"] = "CAUSAL_RECOVERY"
             else:
                 self.latest_signals["nifty_bull"] = "OTHER"
 
-            if ret < -0.15 and slp < -0.05 and (math.isnan(sb) or sb <= 0.40):
+            if ret < -0.15 and slp < -0.05 and sb <= 0.40:
                 self.latest_signals["nifty_bear"] = "CAUSAL_FALL"
             elif off_h >= 0.15 and slp < -0.08:
                 self.latest_signals["nifty_bear"] = "CAUSAL_FADE"
@@ -126,14 +160,13 @@ class Causal5mEngine:
         sx = calc_agg(SENSEX_HW_WEIGHTS)
         if sx:
             ret, slp, off_l, _ = sx
-            if ret > 0.15 and slp > 0.05 and (math.isnan(sb) or sb >= 0.60):
+            if ret > 0.15 and slp > 0.05 and sb >= 0.60:
                 self.latest_signals["sensex_bull"] = "CAUSAL_RISE"
             elif ret <= 0.0 and off_l >= 0.15 and slp > 0.08:
                 self.latest_signals["sensex_bull"] = "CAUSAL_RECOVERY"
             else:
                 self.latest_signals["sensex_bull"] = "OTHER"
 
-        self.latest_signals["last_bar_close_ep"] = bar_close_ep
 
 
 class CleanMasterV3Engine:
@@ -201,19 +234,22 @@ class CleanMasterV3Engine:
         self.killed = False
         return True
 
-    def _quote_ok(self, q: dict[str, Any] | None) -> bool:
-        if not q:
+    def _quote_ok(
+        self, q: dict[str, Any] | None, cutoff: float, symbol: str, expiry: str, strike: float, side: str
+    ) -> bool:
+        if not q or not quote_is_fresh(q.get("exchange_epoch"), q.get("received_epoch"), cutoff):
             return False
-        qa = q.get("quote_age_seconds")
-        if qa is not None and (not math.isfinite(qa) or abs(qa) > MAX_QUOTE_AGE_SEC):
+        if (q.get("symbol"), q.get("expiry"), q.get("strike"), q.get("side")) != (symbol, expiry, strike, side):
+            return False
+        if not q.get("instrument_token") or q.get("lot_size") != self.live_lot_sizes[symbol]:
             return False
         bid, ask, ltp = q.get("bid", 0.0), q.get("ask", 0.0), q.get("ltp", 0.0)
-        return bid > 0 and ask >= bid and ltp > 0
+        return all(math.isfinite(v) for v in (bid, ask, ltp)) and 0 < bid <= ask and ltp > 0
 
     def _spread_pct(self, q: dict[str, Any]) -> float:
         return (q["ask"] - q["bid"]) / q["ltp"] * 100.0
 
-    def _build_closed_record(self, pos: dict[str, Any], ext_t: float, ext_bid: float, reason: str, mode: str) -> dict[str, Any]:
+    def _build_closed_record(self, pos: dict[str, Any], ext_t: float, ext_bid: float, reason: str, mode: str, exit_quote: dict[str, Any]) -> dict[str, Any]:
         raw = ext_bid - pos["entry_ask"]
         qty = int(pos.get("qty") or self.live_lot_sizes[pos["symbol"]])
         lots = 1 if mode == "SHADOW" else get_lots(pos["symbol"])
@@ -240,11 +276,16 @@ class CleanMasterV3Engine:
             "cost_inr": cost,
             "pnl_real_1l": raw * qty - cost,
             "broker_order_ids": pos.get("order_ids", ""),
+            "entry_quote": pos.get("entry_quote"),
+            "exit_quote": dict(exit_quote),
+            "signal_bar_close_epoch": pos.get("signal_bar_close_epoch"),
         }
 
     def _check_exit(self, pos: dict[str, Any], t: float, hm: int, quotes: dict[tuple[float, str], dict[str, Any]]) -> tuple[str | None, float | None]:
         q = quotes.get((pos["strike"], pos["side"]))
-        if not self._quote_ok(q):
+        if t <= pos["entry_t"] or not self._quote_ok(q, t, pos["symbol"], pos["expiry"], pos["strike"], pos["side"]):
+            return None, None
+        if q["instrument_token"] != pos.get("instrument_token") or q.get("bid_qty", 0) < pos["qty"]:
             return None, None
         bid = q["bid"]
         pos["last_t"], pos["last_bid"] = t, bid
@@ -282,7 +323,7 @@ class CleanMasterV3Engine:
         self,
         symbol: str,
         t: float,
-        spot: float,
+        spot: float | None,
         vwap_opt: float | None,
         expiry: str,
         dte: int,
@@ -295,15 +336,11 @@ class CleanMasterV3Engine:
         feed_gap = prev_t is not None and (t - prev_t) > FEED_GAP_LOCK_SEC
         self.last_eval_t[symbol] = t
 
-        self.vwap_sum[symbol] += spot
-        self.vwap_cnt[symbol] += 1
-        vwap = vwap_opt if (vwap_opt and vwap_opt > 0) else (self.vwap_sum[symbol] / self.vwap_cnt[symbol])
-
         # 1. Manage open Core position
         if self.core_pos is not None and self.core_pos["symbol"] == symbol:
             reason, bid = self._check_exit(self.core_pos, t, hm, quotes)
             if reason and bid is not None:
-                rec = self._build_closed_record(self.core_pos, t, bid, reason, EXECUTION_MODE)
+                rec = self._build_closed_record(self.core_pos, t, bid, reason, EXECUTION_MODE, quotes[(self.core_pos["strike"], self.core_pos["side"])])
                 if reason == "SL":
                     self.sl_cnt[self.core_pos["leg"]] += 1
                 self.last_exit_t[self.core_pos["leg"]] = t
@@ -318,20 +355,35 @@ class CleanMasterV3Engine:
         if self.shadow_pos is not None and self.shadow_pos["symbol"] == symbol:
             reason, bid = self._check_exit(self.shadow_pos, t, hm, quotes)
             if reason and bid is not None:
-                rec = self._build_closed_record(self.shadow_pos, t, bid, reason, "SHADOW")
+                rec = self._build_closed_record(self.shadow_pos, t, bid, reason, "SHADOW", quotes[(self.shadow_pos["strike"], self.shadow_pos["side"])])
                 if reason == "SL":
                     self.sl_cnt[self.shadow_pos["leg"]] += 1
                 self.last_exit_t[self.shadow_pos["leg"]] = t
                 self.shadow_pos = None
                 actions.append({"action": "EXIT", "scope": "SHADOW", "trade": rec})
 
+        if spot is None or not math.isfinite(spot) or spot <= 0:
+            return actions
+        self.vwap_sum[symbol] += spot
+        self.vwap_cnt[symbol] += 1
+        vwap = vwap_opt if (vwap_opt and vwap_opt > 0) else (self.vwap_sum[symbol] / self.vwap_cnt[symbol])
+
         if self.paused or self.killed or self.daily_loss_locked() or feed_gap or hm >= EOD_NO_NEW_ENTRY_HM:
             return actions
-
-        ce_l = [dict(q, strike=k[0]) for k, q in quotes.items() if k[1] == "CE" and self._quote_ok(q)]
-        pe_l = [dict(q, strike=k[0]) for k, q in quotes.items() if k[1] == "PE" and self._quote_ok(q)]
+        if causal_signals.get("last_bar_close_ep") != int(t // 300) * 300:
+            return actions
+        chain = {
+            (strike, side): q for (strike, side), q in quotes.items()
+            if self._quote_ok(q, t, symbol, expiry, strike, side)
+        }
+        ce_l = [q for q in chain.values() if q["side"] == "CE"]
+        pe_l = [q for q in chain.values() if q["side"] == "PE"]
         if not ce_l or not pe_l:
             return actions
+
+        def exact_atm(side: str) -> dict[str, Any] | None:
+            key = min((k for k in quotes if k[1] == side), key=lambda k: (abs(k[0] - spot), k[0]))
+            return chain.get(key)
 
         # 3. Core Entries (1A Cross-Index Lock)
         can_enter_core = (self.core_pos is None) if CROSS_INDEX_CORE_LOCK else True
@@ -346,13 +398,21 @@ class CleanMasterV3Engine:
                 cw = max(ce_l, key=lambda x: x.get("oi", 0.0))
                 sig = causal_signals.get("sensex_bull", "OTHER")
                 if cw.get("oi", 0.0) > 0 and spot > cw["strike"] and sig in ("CAUSAL_RISE", "CAUSAL_RECOVERY"):
-                    atm = min(ce_l, key=lambda x: abs(x["strike"] - spot))
-                    if abs(atm["strike"] - spot) <= spot * SENSEX_MAX_ATM_PCT and self._spread_pct(atm) <= MAX_SPREAD_PCT:
+                    atm = exact_atm("CE")
+                    qty = self.get_qty("SENSEX")
+                    if (
+                        atm is not None
+                        and abs(atm["strike"] - spot) <= spot * SENSEX_MAX_ATM_PCT
+                        and self._spread_pct(atm) <= MAX_SPREAD_PCT
+                        and min(atm.get("bid_qty", 0), atm.get("ask_qty", 0)) >= qty
+                    ):
                         ask = atm["ask"]
                         self.core_pos = {
                             "symbol": "SENSEX", "leg": leg, "side": "CE", "expiry": expiry, "dte": dte,
                             "strike": atm["strike"], "signal": sig, "entry_t": t, "entry_ask": ask,
-                            "qty": self.get_qty("SENSEX", is_shadow=False),
+                            "qty": qty, "instrument_token": atm["instrument_token"],
+                            "entry_quote": dict(atm),
+                            "signal_bar_close_epoch": causal_signals["last_bar_close_ep"],
                             "peak_bid": atm["bid"], "trail_on": False, "last_t": t, "last_bid": atm["bid"],
                             "sl_pts": clamp(ask * SENSEX_SL_PCT, *SENSEX_SL_BOUNDS),
                             "trail_trig": clamp(ask * SENSEX_TRAIL_TRIG_PCT, *SENSEX_TRAIL_TRIG_BOUNDS),
@@ -374,12 +434,20 @@ class CleanMasterV3Engine:
                 pw = max(pe_l, key=lambda x: x.get("oi", 0.0))
                 sig = causal_signals.get("nifty_bear", "OTHER")
                 if pw.get("oi", 0.0) > 0 and (spot - pw["strike"]) >= NIFTY_WALL_BUFFER and sig in ("CAUSAL_FALL", "CAUSAL_FADE"):
-                    atm = min(pe_l, key=lambda x: abs(x["strike"] - spot))
-                    if abs(atm["strike"] - spot) <= NIFTY_MAX_ATM_DIST and self._spread_pct(atm) <= MAX_SPREAD_PCT:
+                    atm = exact_atm("PE")
+                    qty = self.get_qty("NIFTY")
+                    if (
+                        atm is not None
+                        and abs(atm["strike"] - spot) <= NIFTY_MAX_ATM_DIST
+                        and self._spread_pct(atm) <= MAX_SPREAD_PCT
+                        and min(atm.get("bid_qty", 0), atm.get("ask_qty", 0)) >= qty
+                    ):
                         self.core_pos = {
                             "symbol": "NIFTY", "leg": leg, "side": "PE", "expiry": expiry, "dte": dte,
                             "strike": atm["strike"], "signal": sig, "entry_t": t, "entry_ask": atm["ask"],
-                            "qty": self.get_qty("NIFTY", is_shadow=False),
+                            "qty": qty, "instrument_token": atm["instrument_token"],
+                            "entry_quote": dict(atm),
+                            "signal_bar_close_epoch": causal_signals["last_bar_close_ep"],
                             "peak_bid": atm["bid"], "trail_on": False, "last_t": t, "last_bid": atm["bid"],
                             "sl_pts": NIFTY_SL_PTS, "trail_trig": NIFTY_TRAIL_TRIG_PTS,
                         }
@@ -399,12 +467,20 @@ class CleanMasterV3Engine:
                 cw = max(ce_l, key=lambda x: x.get("oi", 0.0))
                 sig = causal_signals.get("nifty_bull", "OTHER")
                 if cw.get("oi", 0.0) > 0 and (cw["strike"] - spot) >= NIFTY_WALL_BUFFER and sig in ("CAUSAL_RISE", "CAUSAL_RECOVERY"):
-                    atm = min(ce_l, key=lambda x: abs(x["strike"] - spot))
-                    if abs(atm["strike"] - spot) <= NIFTY_MAX_ATM_DIST and self._spread_pct(atm) <= MAX_SPREAD_PCT:
+                    atm = exact_atm("CE")
+                    qty = self.get_qty("NIFTY", is_shadow=True)
+                    if (
+                        atm is not None
+                        and abs(atm["strike"] - spot) <= NIFTY_MAX_ATM_DIST
+                        and self._spread_pct(atm) <= MAX_SPREAD_PCT
+                        and min(atm.get("bid_qty", 0), atm.get("ask_qty", 0)) >= qty
+                    ):
                         self.shadow_pos = {
                             "symbol": "NIFTY", "leg": leg, "side": "CE", "expiry": expiry, "dte": dte,
                             "strike": atm["strike"], "signal": sig, "entry_t": t, "entry_ask": atm["ask"],
-                            "qty": self.get_qty("NIFTY", is_shadow=True),
+                            "qty": qty, "instrument_token": atm["instrument_token"],
+                            "entry_quote": dict(atm),
+                            "signal_bar_close_epoch": causal_signals["last_bar_close_ep"],
                             "peak_bid": atm["bid"], "trail_on": False, "last_t": t, "last_bid": atm["bid"],
                             "sl_pts": NIFTY_SL_PTS, "trail_trig": NIFTY_TRAIL_TRIG_PTS,
                         }
@@ -412,3 +488,4 @@ class CleanMasterV3Engine:
                         actions.append({"action": "ENTRY", "scope": "SHADOW", "mode": "SHADOW", "pos": dict(self.shadow_pos)})
 
         return actions
+

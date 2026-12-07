@@ -3,7 +3,7 @@
 import logging
 import threading
 import time
-from datetime import date, datetime
+from datetime import datetime
 from typing import Any
 
 import requests
@@ -20,9 +20,9 @@ from config import (
 )
 from db import (
     get_trades_by_date, init_db, load_json_state, load_kv, save_json_state,
-    save_kv, save_trade,
+    save_kv, save_worker_snapshot,
 )
-from strategy import Causal5mEngine, CleanMasterV3Engine
+from strategy import Causal5mEngine, CleanMasterV3Engine, quote_is_fresh
 
 app = FastAPI(title="OptionPilot Clean Master V3 Worker (v2 FINAL)", telemetry={"logs": False})
 logger = logging.getLogger("uvicorn.error")
@@ -86,17 +86,31 @@ class WorkerRuntime:
         self.reminder_sent_date = ""
         self.eod_sent_date = ""
         self.token_to_meta: dict[int, dict[str, Any]] = {}
-        self.latest_spot: dict[str, float] = {}
+        self.latest_spot: dict[str, tuple[float, float, float]] = {}
         self.latest_quotes: dict[str, dict[tuple[float, str], dict[str, Any]]] = {"NIFTY": {}, "SENSEX": {}}
         self.active_expiry: dict[str, tuple[str, int]] = {}
+        self.feed_lock = threading.Lock()
+        self.state_lock = threading.Lock()
+        self.rollover_blocked = False
         self.tradingsymbol_map: dict[tuple[str, float, str], tuple[str, str]] = {}
 
     def persist_engine_state(self) -> None:
         save_json_state("engine_state", self.engine.export_state())
 
     def boot_kite(self, access_token: str) -> str:
+        if self.rollover_blocked:
+            return "UNKNOWN / BLOCKED: previous IST session has an unresolved position."
         if not KITE_API_KEY:
             return "KITE_API_KEY missing in Railway Variables."
+        with self.feed_lock:
+            self.connected = False
+            previous_ticker, self.kws = self.kws, None
+            self.latest_spot.clear()
+            self.active_expiry.clear()
+            for quotes in self.latest_quotes.values():
+                quotes.clear()
+        if previous_ticker is not None:
+            previous_ticker.close()
         self.kite = KiteConnect(api_key=KITE_API_KEY)
         self.kite.set_access_token(access_token)
         profile = self.kite.profile()
@@ -107,7 +121,7 @@ class WorkerRuntime:
         pdc_map = {k.split(":", 1)[1]: float(v["ohlc"]["close"]) for k, v in ohlc_data.items() if v.get("ohlc", {}).get("close", 0) > 0}
         self.causal = Causal5mEngine(pdc_map)
 
-        today_d = date.today()
+        today_d = datetime.now(IST).date()
         tokens: list[int] = []
         self.token_to_meta.clear()
         self.tradingsymbol_map.clear()
@@ -155,23 +169,25 @@ class WorkerRuntime:
                     if center == 0 or abs(st - center) <= band:
                         tok = int(r["instrument_token"])
                         tokens.append(tok)
-                        self.token_to_meta[tok] = {"kind": "OPT", "symbol": sym, "strike": st, "side": r["instrument_type"]}
+                        self.token_to_meta[tok] = {
+                            "kind": "OPT", "symbol": sym, "strike": st, "side": r["instrument_type"],
+                            "expiry": target_exp.isoformat(), "lot_size": int(r.get("lot_size") or 0),
+                        }
                         self.tradingsymbol_map[(sym, st, r["instrument_type"])] = (exch, r["tradingsymbol"])
 
         subscribe_options(nfo_inst, "NIFTY", "NFO", NIFTY_DTE_RANGE, pdc_map.get("NIFTY 50", 0), 50, 600, NIFTY_LOT_SIZE_OVERRIDE)
         subscribe_options(bfo_inst, "SENSEX", "BFO", SENSEX_DTE_RANGE, pdc_map.get("SENSEX", 0), 100, 1500, SENSEX_LOT_SIZE_OVERRIDE)
 
-        if self.kws:
-            try:
-                self.kws.close()
-            except Exception:
-                pass
-        self.kws = KiteTicker(KITE_API_KEY, access_token)
+        ticker = KiteTicker(KITE_API_KEY, access_token)
+        self.kws = ticker
 
         def on_connect(ws, _resp):
             ws.subscribe(tokens)
             ws.set_mode(ws.MODE_FULL, tokens)
-            self.connected = True
+            with self.feed_lock:
+                if self.kws is not ticker:
+                    return
+                self.connected = True
             tg_send(
                 f"✅ <b>Clean Master V3 Connected</b> ({EXECUTION_MODE} mode)\n"
                 f"User: {profile.get('user_name', 'OK')} | Tokens: {len(tokens)}\n"
@@ -180,38 +196,62 @@ class WorkerRuntime:
             )
 
         def on_ticks(_ws, ticks):
-            now_ep = time.time()
-            self.last_tick_ist = datetime.fromtimestamp(now_ep, IST).strftime("%H:%M:%S")
-            for tk in ticks:
-                meta = self.token_to_meta.get(tk["instrument_token"])
-                if not meta:
-                    continue
-                ltp = float(tk.get("last_price") or 0.0)
-                if meta["kind"] == "CAUSAL" and self.causal:
-                    self.causal.on_tick(meta["symbol"], ltp, now_ep)
-                elif meta["kind"] == "SPOT" and ltp > 0:
-                    self.latest_spot[meta["symbol"]] = ltp
-                elif meta["kind"] == "OPT":
-                    depth = tk.get("depth") or {}
-                    buys, sells = depth.get("buy") or [], depth.get("sell") or []
-                    bid = float(buys[0]["price"]) if buys else 0.0
-                    ask = float(sells[0]["price"]) if sells else 0.0
-                    ex_ts = tk.get("exchange_timestamp")
-                    qage = (now_ep - ex_ts.timestamp()) if isinstance(ex_ts, datetime) else 0.0
-                    self.latest_quotes[meta["symbol"]][(meta["strike"], meta["side"])] = {
-                        "ltp": ltp, "bid": bid, "ask": ask,
-                        "oi": float(tk.get("oi") or 0.0),
-                        "quote_age_seconds": qage,
-                    }
+            with self.feed_lock:
+                if self.kws is ticker and self.connected:
+                    self.ingest_ticks(ticks, time.time())
 
         def on_close(_ws, _code, _reason):
-            self.connected = False
+            with self.feed_lock:
+                if self.kws is ticker:
+                    self.connected = False
+                    self.latest_spot.clear()
+                    for quotes in self.latest_quotes.values():
+                        quotes.clear()
 
-        self.kws.on_connect = on_connect
-        self.kws.on_ticks = on_ticks
-        self.kws.on_close = on_close
-        self.kws.connect(threaded=True)
+        ticker.on_connect = on_connect
+        ticker.on_ticks = on_ticks
+        ticker.on_close = on_close
+        ticker.connect(threaded=True)
         return f"Connected ({len(tokens)} tokens, mode={EXECUTION_MODE})."
+
+    def ingest_ticks(self, ticks: list[dict[str, Any]], now_ep: float) -> None:
+        self.last_tick_ist = datetime.fromtimestamp(now_ep, IST).strftime("%H:%M:%S")
+        for tk in ticks:
+            token = tk.get("instrument_token")
+            meta = self.token_to_meta.get(token)
+            if not meta:
+                continue
+            ex_ts = tk.get("exchange_timestamp")
+            exchange_ep = ex_ts.timestamp() if isinstance(ex_ts, datetime) else None
+            ltp = float(tk.get("last_price") or 0.0)
+            symbol = meta["symbol"]
+            fresh = quote_is_fresh(exchange_ep, now_ep, now_ep)
+            if meta["kind"] == "CAUSAL" and self.causal:
+                # Never put a late packet into an already closed bucket.
+                if fresh and int(exchange_ep // 300) == int(now_ep // 300):
+                    self.causal.on_tick(symbol, ltp, now_ep, exchange_ep)
+            elif meta["kind"] == "SPOT":
+                if fresh and ltp > 0:
+                    self.latest_spot[symbol] = (ltp, exchange_ep, now_ep)
+                else:
+                    self.latest_spot.pop(symbol, None)
+            elif meta["kind"] == "OPT":
+                key = (meta["strike"], meta["side"])
+                if not fresh:
+                    self.latest_quotes[symbol].pop(key, None)
+                    continue
+                depth = tk.get("depth") or {}
+                buys, sells = depth.get("buy") or [], depth.get("sell") or []
+                buy = buys[0] if buys else {}
+                sell = sells[0] if sells else {}
+                self.latest_quotes[symbol][key] = {
+                    "symbol": symbol, "instrument_token": token, "strike": meta["strike"],
+                    "expiry": meta["expiry"], "side": meta["side"], "lot_size": meta["lot_size"],
+                    "exchange_epoch": exchange_ep, "received_epoch": now_ep,
+                    "ltp": ltp, "oi": float(tk.get("oi") or 0.0),
+                    "bid": float(buy.get("price") or 0), "ask": float(sell.get("price") or 0),
+                    "bid_qty": int(buy.get("quantity") or 0), "ask_qty": int(sell.get("quantity") or 0),
+                }
 
     def _place_live_order(self, sym: str, strike: float, side: str, txn: str, qty: int, ref_price: float) -> str:
         if EXECUTION_MODE != "LIVE" or self.kite is None:
@@ -251,11 +291,19 @@ class WorkerRuntime:
             day_str = now.strftime("%Y-%m-%d")
             hm = now.hour * 100 + now.minute
 
+            if self.rollover_blocked:
+                continue
             if day_str != self.today:
-                self.today = day_str
-                self.engine = CleanMasterV3Engine(self.today)
-                self.connected = False
-                self.persist_engine_state()
+                if self.engine.core_pos or self.engine.shadow_pos:
+                    self.rollover_blocked = True
+                    self.connected = False
+                    logger.error("UNKNOWN / BLOCKED: unresolved Master V3 position across IST session rollover")
+                    continue
+                with self.state_lock:
+                    self.today = day_str
+                    self.engine = CleanMasterV3Engine(self.today)
+                    self.connected = False
+                    self.persist_engine_state()
 
             # Weekday 08:50 AM IST 1-Tap Login Reminder
             if now.weekday() < 5 and hm == MORNING_LOGIN_REMINDER_HM and self.reminder_sent_date != day_str and not self.connected:
@@ -274,18 +322,35 @@ class WorkerRuntime:
             if cur_min == last_min or now.second < 2:
                 continue
             last_min = cur_min
-            t_ep = time.time()
-            changed = False
-            for sym in ("SENSEX", "NIFTY"):
-                if sym not in self.latest_spot or sym not in self.active_expiry:
+            with self.feed_lock:
+                if not self.connected or self.causal is None:
                     continue
-                exp_s, dte = self.active_expiry[sym]
-                acts = self.engine.on_minute_snapshot(
-                    sym, t_ep, self.latest_spot[sym], None, exp_s, dte,
-                    dict(self.latest_quotes[sym]), self.causal.latest_signals,
-                )
+                t_ep = time.time()
+                signals = dict(self.causal.latest_signals)
+                snapshots = [
+                    (sym, expiry, dte, self.latest_spot.get(sym), {
+                        (strike, side): self.latest_quotes[sym].get((strike, side), {})
+                        for registered, strike, side in self.tradingsymbol_map
+                        if registered == sym
+                    })
+                    for sym, (expiry, dte) in self.active_expiry.items()
+                ]
+            for sym, exp_s, dte, spot_tick, quotes in sorted(snapshots, reverse=True):
+                spot = spot_tick[0] if spot_tick and quote_is_fresh(*spot_tick[1:], t_ep) else None
+                with self.state_lock:
+                    acts = self.engine.on_minute_snapshot(sym, t_ep, spot, None, exp_s, dte, quotes, signals)
+                    if acts:
+                        try:
+                            save_worker_snapshot(
+                                [action["trade"] for action in acts if action["action"] == "EXIT"],
+                                self.engine.export_state(),
+                            )
+                        except Exception:
+                            self.rollover_blocked = True
+                            logger.exception("UNKNOWN / BLOCKED: unable to save verified Master V3 snapshot")
+                            self.connected = False
+                            break
                 for a in acts:
-                    changed = True
                     if a["action"] == "ENTRY":
                         p = a["pos"]
                         oid = self._place_live_order(p["symbol"], p["strike"], p["side"], "BUY", int(p["qty"]), p["entry_ask"]) if a["scope"] == "CORE" else ""
@@ -296,7 +361,6 @@ class WorkerRuntime:
                         tr = a["trade"]
                         if a["scope"] == "CORE":
                             self._place_live_order(tr["symbol"], tr["strike"], tr["side"], "SELL", int(tr["lot_size"]), tr["exit_bid"])
-                        save_trade(tr)
                         icon = "✅" if tr["pnl_real_1l"] > 0 else "🔴"
                         tg_send(
                             f"{icon} <b>[{tr['execution_mode']}] EXIT {tr['leg']}</b> ({tr['exit_reason']})\n"
@@ -305,8 +369,6 @@ class WorkerRuntime:
                         )
                     elif a["action"] == "MAX_LOSS_PAUSE":
                         tg_send(f"🛑 <b>DAILY MAX-LOSS GUARD TRIGGERED</b>\nCore PnL: ₹{a['daily_core_pnl']:+,.1f} (limit -₹{MAX_DAILY_LOSS_INR:,.0f}). New entries PAUSED.")
-            if changed:
-                self.persist_engine_state()
 
 
 rt = WorkerRuntime()
@@ -371,18 +433,30 @@ def telegram_poll_loop() -> None:
                 elif txt.startswith("/eod"):
                     rt.send_eod_telegram(rt.today)
                 elif txt.startswith("/pause"):
-                    rt.engine.paused = True
-                    rt.persist_engine_state()
+                    with rt.state_lock:
+                        if rt.rollover_blocked:
+                            continue
+                        rt.engine.paused = True
+                        rt.persist_engine_state()
                     tg_send("⏸️ New entries PAUSED (open positions still managed).")
                 elif txt.startswith("/resume"):
-                    if rt.engine.resume():
-                        rt.persist_engine_state()
+                    with rt.state_lock:
+                        blocked = rt.rollover_blocked
+                        resumed = not blocked and rt.engine.resume()
+                        if resumed:
+                            rt.persist_engine_state()
+                    if resumed:
                         tg_send("▶️ Worker RESUMED.")
+                    elif blocked:
+                        tg_send("UNKNOWN / BLOCKED: Master V3 state requires reconciliation.")
                     else:
                         tg_send("🛑 Daily loss cap reached. New entries remain paused for this IST session.")
                 elif txt.startswith("/kill"):
-                    rt.engine.killed = True
-                    rt.persist_engine_state()
+                    with rt.state_lock:
+                        if rt.rollover_blocked:
+                            continue
+                        rt.engine.killed = True
+                        rt.persist_engine_state()
                     tg_send("🛑 KILL SWITCH ACTIVATED — no new entries until /resume.")
                 elif txt.startswith("/token "):
                     req_tok = txt.split(" ", 1)[1].strip()
@@ -403,8 +477,15 @@ def telegram_poll_loop() -> None:
 
 @app.on_event("startup")
 def on_startup() -> None:
+    if EXECUTION_MODE != "PAPER":
+        raise RuntimeError("UNKNOWN / BLOCKED: PAPER EOD reconciliation required before LIVE")
     init_db()
-    restored = rt.engine.restore_state(load_json_state("engine_state"))
+    state = load_json_state("engine_state")
+    restored = rt.engine.restore_state(state)
+    if state and not restored and (state.get("core_pos") or state.get("shadow_pos")):
+        rt.rollover_blocked = True
+        logger.error("UNKNOWN / BLOCKED: prior IST session contains an unresolved Master V3 position")
+        return
     saved_tok = load_kv("kite_access_token") if load_kv("kite_token_date") == rt.today else None
     tok = saved_tok or KITE_ACCESS_TOKEN
     if tok:
@@ -423,7 +504,7 @@ def on_startup() -> None:
 
 @app.get("/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "version": "v2_FINAL", "mode": EXECUTION_MODE, "connected": rt.connected, "last_tick_ist": rt.last_tick_ist}
+    return {"ok": not rt.rollover_blocked, "version": "v2_FINAL", "mode": EXECUTION_MODE, "connected": rt.connected, "last_tick_ist": rt.last_tick_ist}
 
 
 @app.get("/login")
@@ -471,3 +552,4 @@ def eod_dashboard(d: str | None = None) -> str:
     <table><tr><th>Mode</th><th>Symbol</th><th>Leg</th><th>Contract</th><th>Time (IST)</th><th>Exit</th><th>Raw Pts</th><th>Net</th></tr>{trs}</table>
     </body></html>
     """
+

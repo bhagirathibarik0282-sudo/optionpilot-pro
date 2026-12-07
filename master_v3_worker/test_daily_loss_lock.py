@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo
 
 from config import MAX_DAILY_LOSS_INR
 from strategy import CleanMasterV3Engine
+from test_paper_safety import make_quote
 
 
 class DailyLossLockTest(unittest.TestCase):
@@ -21,11 +22,11 @@ class DailyLossLockTest(unittest.TestCase):
         self.assertTrue(restored.restore_state(state))
         now = datetime(2026, 12, 9, 13, 0, tzinfo=ZoneInfo("Asia/Kolkata")).timestamp()
         quotes = {
-            (25750, "PE"): {"bid": 199.5, "ask": 200, "ltp": 200, "oi": 10, "quote_age_seconds": 1},
-            (25700, "PE"): {"bid": 220, "ask": 220.5, "ltp": 220, "oi": 100, "quote_age_seconds": 1},
-            (25750, "CE"): {"bid": 199, "ask": 199.5, "ltp": 199, "oi": 10, "quote_age_seconds": 1},
+            (25750, "PE"): make_quote("NIFTY", "2026-12-15", 25750, "PE", 1, 65, now),
+            (25700, "PE"): make_quote("NIFTY", "2026-12-15", 25700, "PE", 2, 65, now, oi=100),
+            (25750, "CE"): make_quote("NIFTY", "2026-12-15", 25750, "CE", 3, 65, now),
         }
-        args = ("NIFTY", now, 25752, 25780, "2026-12-15", 6, quotes, {"nifty_bear": "CAUSAL_FALL"})
+        args = ("NIFTY", now, 25752, 25780, "2026-12-15", 6, quotes, {"nifty_bear": "CAUSAL_FALL", "last_bar_close_ep": now})
         self.assertEqual(restored.on_minute_snapshot(*args), [])
 
         control = CleanMasterV3Engine("2026-12-09")
@@ -33,6 +34,10 @@ class DailyLossLockTest(unittest.TestCase):
         control.paused = True
         self.assertTrue(control.resume())
         self.assertEqual(control.on_minute_snapshot(*args)[0]["action"], "ENTRY")
+
+        control.core_pos = {"symbol": "SENSEX", "leg": "SX_CE_RUN_SL10"}
+        self.assertEqual(control.on_minute_snapshot(*args), [])
+        self.assertEqual(control.core_pos["symbol"], "SENSEX")
 
     def test_new_ist_session_starts_without_the_previous_days_loss(self):
         engine = CleanMasterV3Engine("2026-12-09")
@@ -44,3 +49,4 @@ class DailyLossLockTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

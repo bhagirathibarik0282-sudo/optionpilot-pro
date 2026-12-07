@@ -2,11 +2,13 @@
 
 import json
 from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 import requests
 
-from config import IST, MAX_QUOTE_AGE_SEC, NIFTY_DTE_RANGE, SENSEX_DTE_RANGE
+from config import MAX_QUOTE_AGE_SEC, NIFTY_DTE_RANGE, SENSEX_DTE_RANGE
 
+IST = ZoneInfo("Asia/Kolkata")
 SOURCE_URL = "https://optionpilot-pro-v2-production.up.railway.app/api/research/dashboard-live"
 FEED_SOURCE = "KITE_WEBSOCKET_FULL"
 EXPIRY_RANGES = {"NIFTY": NIFTY_DTE_RANGE, "SENSEX": SENSEX_DTE_RANGE}
@@ -17,7 +19,7 @@ def is_fresh(value: str | None, now: datetime) -> bool:
         timestamp = datetime.fromisoformat(value or "")
     except (TypeError, ValueError):
         return False
-    return timestamp.tzinfo is not None and 0 <= (now - timestamp).total_seconds() <= MAX_QUOTE_AGE_SEC
+    return timestamp.tzinfo is not None and abs((now - timestamp).total_seconds()) <= MAX_QUOTE_AGE_SEC
 
 
 def inspect_feed(payload: dict, now: datetime) -> dict:

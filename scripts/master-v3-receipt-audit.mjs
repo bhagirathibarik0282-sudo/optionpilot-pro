@@ -9,6 +9,40 @@ function isFreshAt(timestamp, cutoff) {
   return age >= 0 && age <= MASTER_V3_MAX_QUOTE_AGE_MS;
 }
 
+function countArchivedCacheMarks(frame) {
+  const cache = frame.websocketDepthAtReady;
+  if (cache?.source !== "KITE_WEBSOCKET_FULL" || cache.cutoffAt !== frame.snapshotReadyAt ||
+      cache.requestedContracts !== frame.options.length || !Array.isArray(cache.marks)) return 0;
+  const cutoff = Date.parse(frame.snapshotReadyAt);
+  const fresh = quote => {
+    const age = cutoff - Date.parse(quote?.observedAt ?? "");
+    const receiptAge = cutoff - Date.parse(quote?.receivedAt ?? "");
+    return Math.abs(age) <= MASTER_V3_MAX_QUOTE_AGE_MS &&
+      receiptAge >= 0 && receiptAge <= MASTER_V3_MAX_QUOTE_AGE_MS;
+  };
+  if (!Number.isFinite(cache.spot?.price) || cache.spot.price <= 0 || !fresh(cache.spot)) return 0;
+  const identity = (expiry, strike, side) => JSON.stringify([expiry, strike, side]);
+  const requested = new Set(frame.options.map(leg => identity(leg.expiry, leg.strike, leg.side)));
+  const counts = new Map();
+  for (const mark of cache.marks) {
+    if (!mark) continue;
+    const key = identity(mark.expiryDate, mark.strike, mark.side);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return cache.marks.filter(mark => mark &&
+    mark.source === "LIVE_RUNTIME_EXACT" && mark.symbol === frame.symbol &&
+    mark.expiryDate === frame.selectedExpiry && mark.side === frame.side &&
+    requested.has(identity(mark.expiryDate, mark.strike, mark.side)) &&
+    counts.get(identity(mark.expiryDate, mark.strike, mark.side)) === 1 &&
+    Number.isSafeInteger(mark.instrumentToken) && mark.instrumentToken > 0 &&
+    Number.isFinite(mark.bid) && mark.bid > 0 && Number.isFinite(mark.ask) && mark.ask > mark.bid &&
+    [mark.lotQuantity, mark.bidQty, mark.askQty].every(Number.isSafeInteger) &&
+    mark.lotQuantity > 0 && mark.bidQty >= mark.lotQuantity && mark.askQty >= mark.lotQuantity &&
+    fresh(mark) && Date.parse(mark.observedAt) <= Date.parse(mark.receivedAt) &&
+    Math.abs(Date.parse(mark.observedAt) - Date.parse(cache.spot.observedAt)) <= 15_000
+  ).length;
+}
+
 export function auditMasterV3Receipts(archive) {
   if (!Array.isArray(archive?.researchMemories) || !/^\d{4}-\d{2}-\d{2}$/.test(archive.tradingDate ?? "")) {
     throw new Error("Expected an OptionPilot EOD archive with tradingDate and researchMemories");
@@ -19,6 +53,7 @@ export function auditMasterV3Receipts(archive) {
     const isC3 = lane === "NIFTY_C3";
     const symbol = isC3 ? "NIFTY" : lane;
     const counts = { frames: 0, duplicateMinutes: 0, optionMarks: 0, usableAskMarks: 0, usableBidMarks: 0, freshTwoSidedMarks: 0, statusCounts: {} };
+    const websocketDepth = { sampledFrames: 0, framesWithValidMarks: 0, validMarks: 0 };
     const minutes = new Set();
     for (const record of archive.researchMemories) {
       const frame = record?.payload;
@@ -32,6 +67,12 @@ export function auditMasterV3Receipts(archive) {
       }
       minutes.add(frame.minuteBucket);
       counts.frames++;
+      if (frame.websocketDepthAtReady != null) {
+        websocketDepth.sampledFrames++;
+        const marks = countArchivedCacheMarks(frame);
+        if (marks > 0) websocketDepth.framesWithValidMarks++;
+        websocketDepth.validMarks += marks;
+      }
       for (const leg of frame.options) {
         counts.optionMarks++;
         const status = leg.status || "MISSING_STATUS";
@@ -48,8 +89,9 @@ export function auditMasterV3Receipts(archive) {
           .every(timestamp => isFreshAt(timestamp, cutoff))) counts.freshTwoSidedMarks++;
       }
     }
-    if (isC3) niftyC3 = counts;
-    else byIndex[symbol] = counts;
+    const laneResult = { ...counts, websocketDepth };
+    if (isC3) niftyC3 = laneResult;
+    else byIndex[symbol] = laneResult;
   }
   return {
     tradingDate: archive.tradingDate,
@@ -58,6 +100,8 @@ export function auditMasterV3Receipts(archive) {
       counts.duplicateMinutes === 0 && counts.usableAskMarks > 0 && counts.usableBidMarks > 0),
     strict30sEvidenceBothIndices: Object.values(byIndex).every(counts =>
       counts.duplicateMinutes === 0 && counts.freshTwoSidedMarks > 0),
+    websocketDepthEvidenceBothIndices: Object.values(byIndex).every(counts =>
+      counts.duplicateMinutes === 0 && counts.websocketDepth.validMarks > 0),
     niftyC3,
     strict30sNiftyC3Evidence: niftyC3.duplicateMinutes === 0 && niftyC3.freshTwoSidedMarks > 0,
     byIndex,
@@ -66,10 +110,13 @@ export function auditMasterV3Receipts(archive) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    if (!process.argv[2]) throw new Error("Usage: node --import tsx scripts/master-v3-receipt-audit.mjs <EOD archive.json>");
+    if (!process.argv[2]) throw new Error("Usage: node --import tsx scripts/master-v3-receipt-audit.mjs <EOD archive.json> [--nifty-c3 | --websocket-depth]");
     const result = auditMasterV3Receipts(JSON.parse(readFileSync(process.argv[2], "utf8")));
     console.log(JSON.stringify(result, null, 2));
-    const passed = process.argv[3] === "--nifty-c3" ? result.strict30sNiftyC3Evidence : result.strict30sEvidenceBothIndices;
+    const mode = process.argv[3];
+    if (mode && !["--nifty-c3", "--websocket-depth"].includes(mode)) throw new Error("Unknown audit mode: " + mode);
+    const passed = mode === "--websocket-depth" ? result.websocketDepthEvidenceBothIndices
+      : mode === "--nifty-c3" ? result.strict30sNiftyC3Evidence : result.strict30sEvidenceBothIndices;
     if (!passed) process.exitCode = 1;
   } catch (error) {
     console.error(error.message);

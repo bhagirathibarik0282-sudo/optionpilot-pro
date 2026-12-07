@@ -68,6 +68,13 @@ class OptionPilotLiveBridge:
             opposite = self.master.records.get(signal.opposite_tradingsymbol)
             if not opposite or opposite.option_type == signal.contract.option_type or opposite.expiry_date != signal.contract.expiry_date or opposite.strike != signal.contract.strike:
                 raise ValueError('opposite contract must be same strike/expiry and other option type')
+            if self.producer:
+                allowed, reason, details = self.producer.check_iv_crush(signal, timestamp(now))
+                self.producer.iv_gate_reason = reason
+                if not allowed:
+                    self.producer.iv_gate_vetoes += 1
+                    return {"status": reason, "iv_crush_gate": details}
+                iv_receipt["iv_crush_gate"] = {"reason": reason, **details}
             if self.require_iv_evidence:
                 return self.engine.on_signal(signal,now,iv_quality_receipt=iv_receipt)
             return self.engine.on_signal(signal,now)
@@ -88,3 +95,4 @@ class OptionPilotLiveBridge:
     def consume_line(self, line, now):
         if len(line.encode()) > 32768: raise ValueError('event exceeds 32 KiB')
         return self.consume(json.loads(line),now)
+

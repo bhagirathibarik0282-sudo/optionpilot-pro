@@ -375,10 +375,11 @@ def telegram_poll_loop() -> None:
                     rt.persist_engine_state()
                     tg_send("⏸️ New entries PAUSED (open positions still managed).")
                 elif txt.startswith("/resume"):
-                    rt.engine.paused = False
-                    rt.engine.killed = False
-                    rt.persist_engine_state()
-                    tg_send("▶️ Worker RESUMED.")
+                    if rt.engine.resume():
+                        rt.persist_engine_state()
+                        tg_send("▶️ Worker RESUMED.")
+                    else:
+                        tg_send("🛑 Daily loss cap reached. New entries remain paused for this IST session.")
                 elif txt.startswith("/kill"):
                     rt.engine.killed = True
                     rt.persist_engine_state()

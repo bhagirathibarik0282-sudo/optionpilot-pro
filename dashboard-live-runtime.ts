@@ -143,6 +143,11 @@ export function readDashboardPremiumSnapshot(filter:PremiumWatchFilter={}){
  return {connected,connectionState:state,brokerSession:readKiteBrokerSessionCheck(),serverTime:new Date().toISOString(),snapshot,createsOrders:false,affectsSelector:false,affectsTelegram:false,affectsExecution:false};
 }
 
+/** Internal Shadow capture only. No quote requests or credentials leave this reader. */
+export function readDashboardMasterV3Depth(...args:Parameters<DashboardLiveStore['masterV3DepthAt']>){
+ return enabled()&&state==='OPEN'?store?.masterV3DepthAt(...args)??null:null;
+}
+
 /** Internal authenticated seller consumer only; never exposes account values in the public stream. */
 export function readDashboardSellerContext(shortToken:number,longToken:number,quantity:number){
  return {connected:state==='OPEN',connectionState:state,runtimeId:store?.runtimeId||null,

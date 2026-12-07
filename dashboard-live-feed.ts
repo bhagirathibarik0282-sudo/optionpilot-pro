@@ -82,6 +82,31 @@ export class DashboardLiveStore {
   return depth?{entry:{...entry},depth}:null;
  }
 
+ /** Read one-lot Shadow evidence from the latest cached FULL packets at the recorder cutoff. */
+ masterV3DepthAt(symbol:string,cutoffAt:string,contracts:readonly {expiry:string;strike:number;side:'CE'|'PE'}[]){
+  const cutoff=Date.parse(cutoffAt);
+  if(!Number.isFinite(cutoff)||dateOf(cutoff)!==this.inventory.date)return null;
+  const fresh=(observedAt:string|null,receivedAt:string)=>{
+   const age=cutoff-Date.parse(observedAt??''),receiptAge=cutoff-Date.parse(receivedAt);
+   return Math.abs(age)<=30_000&&receiptAge>=0&&receiptAge<=30_000;
+  };
+  const spotEntry=this.inventory.entries.find(e=>e.role==='SPOT'&&e.symbol===symbol);
+  const spot=spotEntry?this.ticks.get(spotEntry.token):null;
+  if(!spot||spot.price===null||!fresh(spot.observedAt,spot.receivedAt))return null;
+  const marks=contracts.flatMap(contract=>{
+   const matches=this.inventory.entries.filter(e=>e.role==='OPTION'&&e.symbol===symbol&&
+    e.expiry===contract.expiry&&e.strike===contract.strike&&e.side===contract.side);
+   const entry=matches[0];
+   if(matches.length!==1||!entry.lotSize||!Number.isSafeInteger(entry.lotSize)||entry.lotSize<=0)return [];
+   const depth=this.sellerLeg(entry.token,entry.lotSize)?.depth;
+   if(!depth||!fresh(depth.observedAt,depth.receivedAt)||depth.bidQty<entry.lotSize||
+    depth.askQty<entry.lotSize||Math.abs(Date.parse(depth.observedAt)-Date.parse(spot.observedAt??''))>15_000)return [];
+   return [{...depth,instrumentToken:entry.token}];
+  });
+  return {source:'KITE_WEBSOCKET_FULL' as const,cutoffAt,requestedContracts:contracts.length,
+   spot:{price:spot.price,observedAt:spot.observedAt,receivedAt:spot.receivedAt},marks};
+ }
+
  private quote(e:LiveEntry|undefined,now:number){
    const t=e?this.ticks.get(e.token):null,age=t?now-Date.parse(t.observedAt||''):null,receiptAge=t?now-Date.parse(t.receivedAt):null;
    const fresh=!!t&&age!==null&&receiptAge!==null&&age>=-5000&&age<=30000&&receiptAge>=0&&receiptAge<=30000&&dateOf(now)===this.inventory.date;

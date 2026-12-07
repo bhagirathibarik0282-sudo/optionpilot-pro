@@ -1,7 +1,8 @@
 import { queueIntradayMemoryCycle } from "./intraday-observation-memory-runtime.js";
 import { recordH1Snapshot, type H1IndexInput, type H1TruthVerdict } from "./h1-recorder-adapter.js";
 import { dbInsert, dbSaveResearchMemoryOnce } from "./db.js";
-import { buildH1ReceiptClockShadow } from "./h1-receipt-clock-shadow.js";
+import { readDashboardMasterV3Depth } from "./dashboard-live-runtime.js";
+import { buildH1ReceiptClockShadow, hasH1ReceiptClockPilot } from "./h1-receipt-clock-shadow.js";
 import { bindH1ForwardCandidateDecisions } from "./h1-forward-candidate-decision-binding.js";
 
 export const H1_RUNTIME_BRIDGE_VERSION = "H1_RUNTIME_BRIDGE_V1" as const;
@@ -196,13 +197,42 @@ export async function recordH1FromRuntimeSnapshot(
   let attempted = 0;
   let skipped = 0;
 
-  for (const raw of markets) {
+  const warnShadow = (err: unknown) => {
+    console.warn("[H1_RECEIPT_CLOCK_SHADOW] capture failed:", err instanceof Error ? err.message : err);
+  };
+  // Sample all pilots before awaiting any recorder writes. Cache packets received
+  // after the actual recorder cutoff are rejected by the read-only cache reader.
+  const prepared = markets.map(raw => {
     const market = normalizeIndex(raw);
+    const truthVerdict = market?.timestamp ? truthForSymbol(runtimeTruth, market.symbol) : null;
+    const shadowFrames = market && truthVerdict && hasH1ReceiptClockPilot(raw)
+      ? ([false, true, "NIFTY_C3"] as const).flatMap(mode => {
+        try {
+          const frame = buildH1ReceiptClockShadow(raw, market, truthVerdict, mode);
+          if (!frame) return [];
+          if (!mode) return [frame];
+          let websocketDepthAtReady: ReturnType<typeof readDashboardMasterV3Depth> = null;
+          try {
+            if (frame.options.length)
+              websocketDepthAtReady = readDashboardMasterV3Depth(frame.symbol, frame.snapshotReadyAt, frame.options);
+          } catch (err) {
+            warnShadow(err);
+          }
+          return [{ ...frame, websocketDepthAtReady }];
+        } catch (err) {
+          warnShadow(err);
+          return [];
+        }
+      })
+      : [];
+    return { raw, market, truthVerdict, shadowFrames };
+  });
+
+  for (const { raw, market, truthVerdict, shadowFrames } of prepared) {
     if (!market || !market.timestamp) {
       skipped += 1;
       continue;
     }
-    const truthVerdict = truthForSymbol(runtimeTruth, market.symbol);
     if (!truthVerdict) {
       skipped += 1;
       console.warn(`[H1] skip ${market.symbol}: existing Truth verdict could not be resolved; no fallback truth is invented.`);
@@ -268,19 +298,7 @@ export async function recordH1FromRuntimeSnapshot(
       });
     }
 
-    // A diagnostic failure must not interrupt the existing recorder or its
-    // candidate writes, even if the shadow frame builder itself throws.
-    const warnShadow = (err: unknown) => {
-      console.warn("[H1_RECEIPT_CLOCK_SHADOW] capture failed:", err instanceof Error ? err.message : err);
-    };
-    for (const mode of [false, true, "NIFTY_C3"] as const) {
-      try {
-        const shadow = buildH1ReceiptClockShadow(raw, market, truthVerdict, mode);
-        if (shadow) void dbSaveResearchMemoryOnce(shadow).catch(warnShadow);
-      } catch (err) {
-        warnShadow(err);
-      }
-    }
+    for (const frame of shadowFrames) void dbSaveResearchMemoryOnce(frame).catch(warnShadow);
   }
 
   if (binding.rejected.length > 0) {

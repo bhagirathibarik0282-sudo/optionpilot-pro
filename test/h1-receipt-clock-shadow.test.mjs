@@ -97,7 +97,7 @@ test('one-session capture does not write after market close or after midnight', 
   }
 });
 
-function masterFixture(symbol, { depth = 65, pilotDate = tradeDate } = {}) {
+function masterFixture(symbol, { depth = 65, pilotDate = tradeDate, optionExpiry = expiry } = {}) {
   const side = symbol === 'NIFTY' ? 'PE' : 'CE';
   const strike = symbol === 'NIFTY' ? 25550 : 84000;
   const lotSize = symbol === 'NIFTY' ? 65 : 20;
@@ -107,12 +107,12 @@ function masterFixture(symbol, { depth = 65, pilotDate = tradeDate } = {}) {
     peStrikes: [makeLeg('PE', { strike, expiryDate: date, bid })],
   });
   const m = fixture({ symbol, atmStrike: strike, spot: strike, expiries: [
-    book('Current Expiry', tradeDate), book('Next Expiry', expiry), book('Monthly', expiry, 140),
+    book('Current Expiry', tradeDate), book('Next Expiry', optionExpiry), book('Monthly', optionExpiry, 140),
   ] });
   startH1ReceiptClockPilot(m, symbol, start, undefined, pilotDate);
   captureH1SpotReceipt(m, "2026-12-03T06:32:40.000Z", "2026-12-03T06:32:39.000Z");
-  captureH1OptionReceipt(m, expiry, strike, side, { ...proof, lotSize, askQty: depth, bidQty: lotSize }, 'Next Expiry');
-  captureH1OptionReceipt(m, expiry, strike, side, { ...proof, lotSize, askQty: 0, bidQty: 0 }, 'Monthly');
+  captureH1OptionReceipt(m, optionExpiry, strike, side, { ...proof, lotSize, askQty: depth, bidQty: lotSize }, 'Next Expiry');
+  captureH1OptionReceipt(m, optionExpiry, strike, side, { ...proof, lotSize, askQty: 0, bidQty: 0 }, 'Monthly');
   sealH1ReceiptClockPilot(m, ready);
   return { m, side, strike, lotSize };
 }
@@ -136,6 +136,20 @@ test('Master V3 capture is date-gated per index and uses the exact eligible expi
   for (const { m } of [masterFixture('BANKNIFTY'), masterFixture('NIFTY', { pilotDate: '2026-12-02' })]) {
     assert.equal(hasH1ReceiptClockPilot(m), false);
     assert.equal(buildH1ReceiptClockShadow(m, m, 'TRUE', true), null);
+  }
+});
+
+test('Master V3 NIFTY PE accepts 3–7 calendar DTE only', () => {
+  for (const [optionExpiry, eligible] of [
+    ['2026-12-05', false],
+    ['2026-12-06', true],
+    ['2026-12-10', true],
+    ['2026-12-11', false],
+  ]) {
+    const { m, side, strike } = masterFixture('NIFTY', { optionExpiry });
+    const frame = buildH1ReceiptClockShadow(m, m, 'TRUE', true);
+    assert.equal(frame.selectedExpiry, eligible ? optionExpiry : null);
+    assert.equal(masterV3ReceiptLegAt(frame, ready, optionExpiry, strike, side, 'BUY')?.price, eligible ? 152 : undefined);
   }
 });
 
@@ -223,10 +237,11 @@ test('NIFTY C3 captures its own same-day afternoon CE depth alongside NIFTY PE',
 });
 
 const source = p => readFileSync(new URL('../' + p, import.meta.url), 'utf8');
-const withStrippedTypes = s => stripTypeScriptTypes(s.replace(/^import[\s\S]*?;\n/gm,'').replace(/^export /gm,''));
+const withStrippedTypes = (s, options) => stripTypeScriptTypes(s.replace(/^import[\s\S]*?;\n/gm,'').replace(/^export /gm,''), options);
 test('real H1 bridge preserves normalized start-time path and writes separately only when piloted', async () => {
   const live = [], shadow = [];
-  const c = vm.createContext({ console, buildH1ReceiptClockShadow,
+  const c = vm.createContext({ console, buildH1ReceiptClockShadow, hasH1ReceiptClockPilot,
+    readDashboardMasterV3Depth: (symbol, cutoffAt, options) => ({symbol,cutoffAt,count:options.length}),
     dbInsert: async () => {}, recordH1Snapshot: async input => live.push(input),
     dbSaveResearchMemoryOnce: async frame => shadow.push(frame), queueIntradayMemoryCycle: () => {},
     bindH1ForwardCandidateDecisions: () => ({ accepted: [], rejected: [] }),
@@ -238,7 +253,9 @@ test('real H1 bridge preserves normalized start-time path and writes separately 
   assert.equal(live.length,2); assert.equal(live[1].now.toISOString(), start);
   assert.equal(live[0].calculationVersion,live[1].calculationVersion);
   assert.equal(shadow[0].snapshotReadyAt,ready);
+  assert.ok(!Object.hasOwn(shadow[0], 'websocketDepthAtReady'));
   await c.recordH1FromRuntimeSnapshot(['NIFTY','SENSEX'].map(s => masterFixture(s).m),'TRUE');
+  assert.deepEqual(shadow.slice(1).map(frame => frame.websocketDepthAtReady?.count), [1,1]);
   assert.deepEqual(shadow.slice(1).map(frame => [frame.symbol, frame.version]), [
     ['NIFTY','MASTER_V3_RECEIPT_CLOCK_SHADOW_V1'], ['SENSEX','MASTER_V3_RECEIPT_CLOCK_SHADOW_V1'],
   ]);
@@ -288,7 +305,8 @@ test('archive cutoff refuses a missing spot source and an asynchronous spot-opti
 test('diagnostic failure does not interrupt live recorder or selector evidence', async () => {
   const written = [];
   const c = vm.createContext({
-    console: {warn() {}}, buildH1ReceiptClockShadow: () => { throw Error('pilot fault'); },
+    console: {warn() {}}, hasH1ReceiptClockPilot: () => true,
+    buildH1ReceiptClockShadow: () => { throw Error('pilot fault'); },
     dbInsert: async kind => written.push(kind), recordH1Snapshot: async () => written.push('LIVE'),
     dbSaveResearchMemoryOnce: async () => assert.fail('must not write a failed shadow frame'),
     queueIntradayMemoryCycle: () => {},
@@ -299,4 +317,71 @@ test('diagnostic failure does not interrupt live recorder or selector evidence',
   assert.equal(result.attempted, 1);
   assert.ok(written.includes('LIVE'));
   assert.ok(written.includes('H1_EXECUTION_CANDIDATE_DECISION'));
+});
+
+
+test('cached V3 Shadow book keeps exact identity, depth and actual cutoff', () => {
+  const c = vm.createContext({ crypto: globalThis.crypto });
+  for (const file of ['kite-immediate-token-registry.ts', 'h1-kite-exact-depth-adapter.ts', 'dashboard-live-feed.ts']) {
+    vm.runInContext(withStrippedTypes(source(file), {mode:'transform'}), c);
+  }
+  const Store = vm.runInContext('DashboardLiveStore', c);
+  const entries = [
+    { token: 1, label: 'NIFTY 50', role: 'SPOT', symbol: 'NIFTY' },
+    { token: 2, label: 'EXACT PE', role: 'OPTION', symbol: 'NIFTY', expiry, strike: 25550, side: 'PE', lotSize: 65 },
+  ];
+  const store = new Store({ entries, omittedExpiries: [], missing: [], date: tradeDate });
+  const at = '2026-12-03T06:33:10.000Z';
+  const cached = (qty = 65) => ({
+    instrumentToken: 2, mode: 'full', isIndex: false, exchangeTimestamp: at,
+    marketDepth: { buy: [{price: 150, quantity: qty}], sell: [{price: 152, quantity: 65}] },
+  });
+  store.ingest([{instrumentToken: 1, mode: 'full', isIndex: true, lastPrice: 25545, exchangeTimestamp: at}, cached()], at);
+  const contract = { expiry, strike: 25550, side: 'PE' };
+  const result = store.masterV3DepthAt('NIFTY', ready, [contract]);
+  assert.equal(result.cutoffAt, ready);
+  assert.equal(result.marks.length, 1);
+  assert.equal(result.marks[0].instrumentToken, 2);
+  assert.equal(result.marks[0].bidQty, 65);
+  assert.equal(result.marks[0].askQty, 65);
+  assert.equal(store.masterV3DepthAt('NIFTY', ready, [{...contract, side: 'CE'}]).marks.length, 0);
+  assert.equal(store.masterV3DepthAt('NIFTY', '2026-12-03T06:33:40.001Z', [contract]), null);
+  store.ingest([cached(64)], at);
+  assert.equal(store.masterV3DepthAt('NIFTY', ready, [contract]).marks.length, 0);
+  store.ingest([cached()], '2026-12-03T06:33:18.500Z');
+  assert.equal(store.masterV3DepthAt('NIFTY', ready, [contract]).marks.length, 0);
+});
+
+
+test('EOD validates the archived exact websocket book independently of the REST marks', () => {
+  const frames = ['NIFTY', 'SENSEX'].map(symbol => {
+    const { m, side, strike, lotSize } = masterFixture(symbol);
+    const frame = buildH1ReceiptClockShadow(m, m, 'TRUE', true);
+    const at = '2026-12-03T06:33:12.000Z';
+    frame.websocketDepthAtReady = {
+      source: 'KITE_WEBSOCKET_FULL', cutoffAt: frame.snapshotReadyAt, requestedContracts: 1,
+      spot: {price: strike, observedAt: at, receivedAt: at},
+      marks: [{source: 'LIVE_RUNTIME_EXACT', instrumentToken: 2, symbol, expiryDate: expiry,
+        strike, side, observedAt: at, receivedAt: at, bid: 150, ask: 152,
+        lotQuantity: lotSize, bidQty: lotSize, askQty: lotSize}],
+    };
+    return frame;
+  });
+  const archive = {tradingDate: tradeDate, researchMemories: frames.map(payload => ({kind: payload.version, payload}))};
+  const result = auditMasterV3Receipts(archive);
+  assert.equal(result.websocketDepthEvidenceBothIndices, true);
+  assert.equal(result.byIndex.NIFTY.websocketDepth.validMarks, 1);
+  for (const tamper of [
+    (cache, mark) => { mark.receivedAt = '2026-12-03T06:33:18.401Z'; },
+    (cache, mark) => { mark.expiryDate = '2026-12-09'; },
+    (cache, mark) => { mark.bidQty--; },
+    (cache, mark) => { cache.marks.push({...mark}); },
+    (cache, mark) => { cache.cutoffAt = '2026-12-03T06:33:18.399Z'; },
+    (cache, mark) => { cache.spot.observedAt = '2026-12-03T06:32:45.000Z'; },
+  ]) {
+    const damaged = structuredClone(archive);
+    const cache = damaged.researchMemories[0].payload.websocketDepthAtReady;
+    tamper(cache, cache.marks[0]);
+    assert.equal(auditMasterV3Receipts(damaged).websocketDepthEvidenceBothIndices, false);
+  }
 });

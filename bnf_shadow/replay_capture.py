@@ -21,7 +21,7 @@ from .domain import IST, timestamp
 
 VERSION = 'BNF_SHADOW_REPLAY_V1'
 CODE_FILES = ('domain.py', 'engine.py', 'bridge.py', 'depth_source.py',
-              'live_signal_source.py', 'iv_quality.py')
+              'live_signal_source.py', 'iv_quality.py', '../iv_crush_gate.py')
 
 def source_hashes():
     base = Path(__file__).parent
@@ -50,6 +50,8 @@ def clean_input(event):
                        'marketDepth': {'buy': levels('buy'), 'sell': levels('sell')}},
             'market_context': {**{k: context[k] for k in ('symbol', 'vwap_basis', 'comparison_policy',
                                                        'spot_ltp', 'vwap', 'spot_ts', 'vwap_ts')},
+                               **({'india_vix': {k: context['india_vix'][k] for k in ('price', 'observed_at', 'received_at')}}
+                                  if 'india_vix' in context else {}),
                                'reference_identity': {k: reference[k] for k in ('spotToken','nearFutureToken','nearFutureLabel',
                                                                                 'nearFutureExpiry','masterDate','vwapBasis','comparisonPolicy')}}}
 
@@ -209,3 +211,4 @@ def make_capture(cfg, master, env=None):
     if env.get('BNF_SHADOW_REPLAY_CAPTURE_ENABLED') != 'true': return None
     root = Path(env.get('RAILWAY_VOLUME_MOUNT_PATH') or '/app/data')/'bnf-shadow-replay'
     return ReplayCapture(cfg, master, root)
+

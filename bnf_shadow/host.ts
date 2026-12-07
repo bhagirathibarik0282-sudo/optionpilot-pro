@@ -27,7 +27,7 @@ export function bindBnfHostMaster(entries:Entry[], rows:Row[], asof:string) {
   const futures=rows.filter(r=>r.exchange==='NFO'&&r.name==='BANKNIFTY'&&r.instrument_type==='FUT'&&r.expiry&&/^\d{4}-\d{2}-\d{2}$/.test(r.expiry)&&r.expiry>=asof).sort((a,b)=>a.expiry!.localeCompare(b.expiry!));
   if(!futures.length||futures.filter(r=>r.expiry===futures[0].expiry).length!==1)throw Error('UNAMBIGUOUS_NEAR_FUTURE_REQUIRED');
   const future=futures[0];
-  const enriched:Entry[]=[{...spots[0]},...selected.filter(e=>e.role==='OPTION'),{instrumentToken:future.instrument_token,symbol:'BANKNIFTY',role:'FUTURE',instrumentLabel:future.tradingsymbol,expiry:future.expiry}];
+  const enriched:Entry[]=[{...spots[0]},...entries.filter(e=>e.role==='INDIA_VIX'),...selected.filter(e=>e.role==='OPTION'),{instrumentToken:future.instrument_token,symbol:'BANKNIFTY',role:'FUTURE',instrumentLabel:future.tradingsymbol,expiry:future.expiry}];
   return {entries:enriched,options,referenceTokens:entries.some(e=>e.instrumentToken===future.instrument_token)?[]:[future.instrument_token]};
 }
 
@@ -143,8 +143,10 @@ export function createBnfShadowHost(config:any,deps:any={}) {
           health.lastReportAt=new Date(now()).toISOString();publish();
         }
         if(value.status==='SHADOW_SOURCE_STATUS'){
-          const counts:any={};for(const key of ['observations','signals','rejected','warmup','contracts','retained_observations'])if(Number.isSafeInteger(value[key])&&value[key]>=0)counts[key]=value[key];
-          state.sourceCounts=counts;
+          const counts:any={};for(const key of ['observations','signals','rejected','warmup','contracts','retained_observations','iv_gate_vetoes'])if(Number.isSafeInteger(value[key])&&value[key]>=0)counts[key]=value[key];
+          const gateReason = typeof value.iv_gate_reason === 'string' &&
+            /^(?:VETO_[A-Z0-9_]{1,70}|PASS_IV_CRUSH_GATE)$/.test(value.iv_gate_reason) ? value.iv_gate_reason : null;
+          state.sourceCounts=gateReason ? {...counts, ivGateReason:gateReason} : counts;
           health.lastReportedCounts={...counts};
           const allowed=['WARMUP','SOURCE_RESET_WARMUP','SIGNAL_EVIDENCE_READY','SOURCE_EVIDENCE_REJECTED','DUPLICATE_OR_OUT_OF_ORDER','CROSS_SESSION_BASELINE','OPPOSITE_CONTRACT_MISSING','EXACT_180S_PAIR_WARMUP','EXPIRY_CLOCK_CHANGED','QUAD_ALIGN_NOT_QUALIFIED'];
           health.sourceReason=allowed.includes(value.reason)?value.reason:null;
@@ -174,3 +176,4 @@ export function createBnfShadowHost(config:any,deps:any={}) {
   }
   return result;
 }
+

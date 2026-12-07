@@ -4,35 +4,61 @@ No DB read, interpolation, timestamp relabelling or cached minute-bar IV.
 """
 from collections import OrderedDict
 from dataclasses import asdict
-from datetime import timedelta
+from datetime import time, timedelta
 import math
 from .domain import QuadAlignSignal, integer, timestamp
-from .iv_quality import PROFILE, solve_iv
+from .iv_quality import PROFILE, RATE, solve_iv
+from iv_crush_gate import LiveIVCrushGatekeeper, receipt_is_fresh
 
 
 class LiveSignalProducer:
     def __init__(self, cfg, master):
         self.cfg, self.master = cfg, master
         self.history = OrderedDict()
+        self.iv_gate = LiveIVCrushGatekeeper()
+        self.opening_feed_seen = False
+        self.spot_history = {}
+        self.iv_gate_reason = None
+        self.iv_gate_vetoes = 0
+        self.strikes_by_expiry = {}
+        self.contracts_by_pair = {}
+        for contract in master.records.values():
+            self.strikes_by_expiry.setdefault(contract.expiry_date, set()).add(contract.strike)
+            self.contracts_by_pair.setdefault((contract.expiry_date, contract.strike), []).append(contract)
         self.day = None
         self.counts = {'observations': 0, 'signals': 0, 'rejected': 0, 'warmup': 0}
         self.last_reason = 'WARMUP'
 
     def reset(self):
-        self.history.clear(); self.last_reason = 'SOURCE_RESET_WARMUP'
+        self.history.clear()
+        self.spot_history.clear()
+        if self.iv_gate.get_anchor('BANKNIFTY') is None:
+            self.opening_feed_seen = False
+        self.last_reason = 'SOURCE_RESET_WARMUP'
 
     def status(self):
         return {**self.counts, 'reason': self.last_reason, 'contracts': len(self.history),
                 'retained_observations': sum(len(h) for h in self.history.values()),
+                'iv_gate_reason': self.iv_gate_reason, 'iv_gate_vetoes': self.iv_gate_vetoes,
                 'max_contracts': 32, 'max_observations_per_contract': 256}
 
     def observe(self, event, tick, now):
         now = timestamp(now)
-        if self.day != now.date(): self.history.clear(); self.day = now.date()
+        if self.day != now.date():
+            self.iv_gate.reset_daily_anchors()
+            self.reset()
+            self.day = now.date()
         try:
             contract = self.master.records[event['tradingsymbol']]
             self.master.verify(contract, now)
-            self.master.verify_selection(contract, tick.spot_ltp, now)
+            eligible = True
+            try:
+                self.master.verify_selection(contract, tick.spot_ltp, now)
+            except ValueError:
+                opening = self.iv_gate.get_anchor(contract.symbol)
+                if not opening or contract.strike != opening.strike or contract.expiry_date != timestamp(opening.expiry).date():
+                    raise
+                eligible = False
             clock = event.get('signal_source')
             if type(clock) is not dict or clock.get('expiry_clock_source') != 'INDEX_EXPIRY_CLOCK':
                 raise ValueError('EXPIRY_CLOCK_EVIDENCE_MISSING')
@@ -45,8 +71,22 @@ class LiveSignalProducer:
             if spot_ts.date() != asof.date() or not 0 <= (asof-spot_ts).total_seconds() <= 2:
                 raise ValueError('OPTION_SPOT_NOT_SYNCHRONIZED')
             iv = solve_iv(contract.option_type, tick.ltp, tick.spot_ltp, contract.strike, asof, expiry)
+            mid = None
+            if min(tick.best_bid_qty, tick.best_ask_qty) > 0 and 0 < tick.best_bid < tick.best_ask:
+                mid = (tick.best_bid + tick.best_ask) / 2
             row = {'asof': asof, 'expiry': expiry, 'premium': tick.ltp, 'spot': tick.spot_ltp,
-                   'spot_ts': spot_ts, 'iv': iv, 'oi': oi, 'vwap': tick.vwap}
+                   'spot_ts': spot_ts, 'received': tick.receive_ts, 'iv': iv, 'oi': oi, 'vwap': tick.vwap,
+                   'india_vix': context.get('india_vix'), 'mid': mid}
+            if time(9, 15) <= now.time() < self.iv_gate.anchor_time:
+                self.opening_feed_seen = True
+            # Retain one real observation per second. A repeated context tick
+            # cannot move its source timestamp or manufacture a 15m baseline.
+            spot_second = int(spot_ts.timestamp())
+            if spot_second not in self.spot_history:
+                self.spot_history[spot_second] = (spot_ts, tick.spot_ltp)
+                self.spot_history.pop(spot_second - 931, None)
+                if len(self.spot_history) > 931:
+                    del self.spot_history[min(self.spot_history)]
             # Expire old observations against the actual consumer clock.
             since = now-timedelta(seconds=180+self.cfg.max_quote_age_sec)
             for name in list(self.history):
@@ -66,8 +106,11 @@ class LiveSignalProducer:
             self.history.move_to_end(contract.tradingsymbol)
             while len(self.history) > 32: self.history.popitem(last=False)
             self.counts['observations'] += 1
-            candidates = [c for c in self.master.records.values() if c.expiry_date == contract.expiry_date and c.strike == contract.strike]
+            candidates = self.contracts_by_pair[(contract.expiry_date, contract.strike)]
+            self._capture_opening(candidates, asof, now)
             events = []
+            if not eligible:
+                return events  # Observe the anchor after ATM shifts, without generating a candidate.
             # Evaluate both sides when the pair completes, irrespective of arrival order.
             for selected in candidates:
                 result = self._candidate(selected, asof, now)
@@ -80,6 +123,86 @@ class LiveSignalProducer:
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
             self.counts['rejected'] += 1; self.last_reason = 'SOURCE_EVIDENCE_REJECTED'
             return []
+
+    def _capture_opening(self, pair, asof, now):
+        # On a mid-session process start, do not silently rebase the opening.
+        if not self.opening_feed_seen or self.iv_gate.get_anchor('BANKNIFTY'):
+            return
+        if asof.time() < self.iv_gate.anchor_time or len(pair) != 2:
+            return
+        rows = {c.option_type: self.history.get(c.tradingsymbol, {}).get(asof) for c in pair}
+        ce, pe = rows.get('CE'), rows.get('PE')
+        if not ce or not pe or ce['expiry'] != pe['expiry'] or ce['spot_ts'] != pe['spot_ts'] or ce['spot'] != pe['spot']:
+            return
+        if not all(receipt_is_fresh(r['asof'], r['received'], now) for r in (ce, pe)):
+            return
+        strike = min(self.strikes_by_expiry[pair[0].expiry_date], key=lambda n: (abs(n-ce['spot']), -n))
+        if pair[0].strike != strike:
+            return
+        ce_iv = self._depth_iv('CE', strike, ce)
+        pe_iv = self._depth_iv('PE', strike, pe)
+        if ce_iv is not None and pe_iv is not None:
+            self.iv_gate.update_anchor_if_needed('BANKNIFTY', now, strike, ce['spot'], ce_iv, pe_iv,
+                                                 ce['premium'], pe['premium'], expiry=ce['expiry'].isoformat())
+
+    @staticmethod
+    def _depth_iv(side, strike, row):
+        # The LTP can remain unchanged even while WebSocket depth is fresh.
+        # Use a fresh two-sided midpoint consistently for this separate IV gate.
+        if row['mid'] is None:
+            return None
+        try:
+            return solve_iv(side, row['mid'], row['spot'], strike, row['asof'], row['expiry'])
+        except ValueError:
+            return None
+
+    def check_iv_crush(self, signal, now):
+        contract = signal.contract
+        anchor = self.iv_gate.get_anchor(contract.symbol)
+        if anchor is None:
+            return False, 'VETO_NO_0918_IV_ANCHOR', {}
+        pair = self.contracts_by_pair.get((contract.expiry_date, anchor.strike), ())
+        exact = [c for c in pair if c.option_type == contract.option_type]
+        if len(exact) != 1:
+            return False, 'VETO_FIXED_CONTRACT_MISMATCH', {}
+        # Use the fixed opening strike at the candidate cutoff, even if its own
+        # ATM strike has changed. Never substitute the candidate's current IV.
+        rows = self.history.get(exact[0].tradingsymbol, {})
+        row = next((r for r in reversed(rows.values()) if r['asof'] <= signal.signal_ts), None)
+        if not row or not receipt_is_fresh(row['asof'], row['received'], now):
+            return False, 'VETO_MISSING_LIVE_IV', {}
+        if row['expiry'].isoformat() != anchor.expiry:
+            return False, 'VETO_FIXED_CONTRACT_MISMATCH', {}
+        current = self.history.get(contract.tradingsymbol, {}).get(signal.signal_ts)
+        if not current or not receipt_is_fresh(current['asof'], current['received'], now):
+            return False, 'VETO_MISSING_LIVE_SPOT', {}
+        target = current['spot_ts'] - timedelta(minutes=15)
+        stamp = int(target.timestamp())
+        baseline = next((obs for sec in range(stamp, stamp-6, -1)
+                         if (obs := self.spot_history.get(sec)) and 0 <= (target-obs[0]).total_seconds() <= 5), None)
+        move = current['spot'] - baseline[1] if baseline else None
+        vix = current['india_vix']
+        vix_value = None
+        if isinstance(vix, dict):
+            try:
+                if receipt_is_fresh(timestamp(vix['observed_at']), timestamp(vix['received_at']), now):
+                    vix_value = vix['price']
+            except (TypeError, KeyError, ValueError, AttributeError):
+                pass
+
+        fixed_iv = self._depth_iv(contract.option_type, anchor.strike, row)
+        current_iv = fixed_iv if row is current else self._depth_iv(contract.option_type, contract.strike, current)
+        delta = vega = None
+        if current_iv is not None:
+            root_t = math.sqrt((current['expiry']-current['asof']).total_seconds() / (365*86400))
+            sigma = current_iv / 100
+            d1 = (math.log(current['spot']/contract.strike)+(RATE+sigma*sigma/2)*root_t**2)/(sigma*root_t)
+            call_delta = (1+math.erf(d1/math.sqrt(2)))/2
+            delta = call_delta if contract.option_type == 'CE' else call_delta-1
+            vega = current['spot'] * math.exp(-d1*d1/2) * root_t / (100*math.sqrt(2*math.pi))
+        return self.iv_gate.evaluate_entry(contract.symbol, contract.option_type, now,
+            current['spot'], vix_value, fixed_iv, delta, vega, move,
+            fixed_strike=anchor.strike, expiry=row['expiry'].isoformat())
 
     def _candidate(self, contract, asof, now):
         baseline = asof-timedelta(seconds=180)
@@ -115,3 +238,4 @@ class LiveSignalProducer:
         wire = asdict(signal); wire['contract'] = contract.wire()
         wire['signal_ts'], wire['baseline_ts'] = asof.isoformat(), baseline.isoformat()
         return {'type': 'signal', 'signal': wire, 'iv_evidence': evidence}
+

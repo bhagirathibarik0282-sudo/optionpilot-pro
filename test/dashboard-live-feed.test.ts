@@ -233,3 +233,25 @@ test('REST OI refuses token swaps, duplicate, carried prior-session, expired cyc
   [[1,21650,30,false],[2,21700,20,false],[3,21750,10,false]],'current ATM band top-three CE ranks deterministic');
  assert.equal(order?.bandWallRanks?.pe[0]?.tied,true,'PE ties remain labelled; valid zero is not a wall');
 });
+
+test('supplemental participation stocks preserve existing option expiry coverage',()=>{
+ const rows=master();
+ const stocks=['BHARTIARTL','LT','ITC'];
+ const stockRows=stocks.map((tradingsymbol,i)=>({
+  instrument_token:100+i,tradingsymbol,exchange:'NSE',instrument_type:'EQ',
+ }));
+ const keys=stocks.map(symbol=>'NSE:'+symbol);
+ rows.push(...stockRows);
+ const original=buildDashboardLiveInventory(rows,date,[],13);
+ const full=buildDashboardLiveInventory(rows,date,[],13,keys);
+ assert.deepEqual(full.entries,original.entries);
+ assert.deepEqual(full.omittedExpiries,original.omittedExpiries);
+ assert(keys.every(key=>full.missing.includes(key)));
+ const withAllExpiries=buildDashboardLiveInventory(rows,date,[],22);
+ const spare=buildDashboardLiveInventory(rows,date,[],22,keys);
+ assert.deepEqual(spare.entries.filter(entry=>entry.role==='STOCK').map(entry=>entry.label),stocks);
+ assert.deepEqual(spare.entries.filter(entry=>entry.role!=='STOCK'),withAllExpiries.entries);
+ const ambiguous=buildDashboardLiveInventory([...rows,{...stockRows[0],instrument_token:200}],date,[],22,keys);
+ assert(ambiguous.missing.includes(keys[0]));
+ assert(!ambiguous.entries.some(entry=>entry.label===stocks[0]));
+});

@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
 import { MASTER_V3_RECEIPT_CLOCK_SHADOW, masterV3ReceiptLegAt } from "../h1-receipt-clock-shadow.ts";
 
 const MASTER_V3_MAX_QUOTE_AGE_MS = 30_000;
@@ -110,13 +111,34 @@ export function auditMasterV3Receipts(archive) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    if (!process.argv[2]) throw new Error("Usage: node --import tsx scripts/master-v3-receipt-audit.mjs <EOD archive.json> [--nifty-c3 | --websocket-depth]");
-    const result = auditMasterV3Receipts(JSON.parse(readFileSync(process.argv[2], "utf8")));
+    const { values, positionals } = parseArgs({
+      args: process.argv.slice(2),
+      options: {
+        "nifty-c3": { type: "boolean" },
+        "websocket-depth": { type: "boolean" },
+        index: { type: "string" },
+      },
+      allowPositionals: true,
+    });
+    const checkDepth = values["websocket-depth"];
+    const checkC3 = values["nifty-c3"];
+    const index = values.index;
+    if (positionals.length !== 1 || (checkDepth && checkC3) ||
+        (index !== undefined && (!checkDepth || !["NIFTY", "SENSEX"].includes(index)))) {
+      throw new Error("Usage: node --import tsx scripts/master-v3-receipt-audit.mjs <EOD archive.json> [--nifty-c3 | --websocket-depth [--index NIFTY|SENSEX]]");
+    }
+    const result = auditMasterV3Receipts(JSON.parse(readFileSync(positionals[0], "utf8")));
+    let passed = result.strict30sEvidenceBothIndices;
+    if (checkDepth && index) {
+      const counts = result.byIndex[index];
+      passed = counts.duplicateMinutes === 0 && counts.websocketDepth.validMarks > 0;
+      result.websocketDepthCheck = { index, passed };
+    } else if (checkDepth) {
+      passed = result.websocketDepthEvidenceBothIndices;
+    } else if (checkC3) {
+      passed = result.strict30sNiftyC3Evidence;
+    }
     console.log(JSON.stringify(result, null, 2));
-    const mode = process.argv[3];
-    if (mode && !["--nifty-c3", "--websocket-depth"].includes(mode)) throw new Error("Unknown audit mode: " + mode);
-    const passed = mode === "--websocket-depth" ? result.websocketDepthEvidenceBothIndices
-      : mode === "--nifty-c3" ? result.strict30sNiftyC3Evidence : result.strict30sEvidenceBothIndices;
     if (!passed) process.exitCode = 1;
   } catch (error) {
     console.error(error.message);

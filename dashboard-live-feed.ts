@@ -14,7 +14,9 @@ const dateOf=(at:number)=>new Date(at+19800000).toISOString().slice(0,10);
 const number=(v:unknown):number|null=>typeof v==='number'&&Number.isFinite(v)?v:null;
 
 /** Whole expiry inventories only; never labels ATM/CORE as full chain. */
-export function buildDashboardLiveInventory(rows:KiteInstrumentMasterRow[],date:string,quoteKeys:string[],limit=3000):LiveInventory {
+export function buildDashboardLiveInventory(
+ rows:KiteInstrumentMasterRow[],date:string,quoteKeys:string[],limit=3000,supplementalStockKeys:readonly string[]=[],
+):LiveInventory {
  const entries:LiveEntry[]=[],missing:string[]=[],omittedExpiries:string[]=[];
  const add=(row:KiteInstrumentMasterRow,entry:Omit<LiveEntry,'token'|'label'>)=>{if(!entries.some(e=>e.token===row.instrument_token))entries.push({token:row.instrument_token,label:row.tradingsymbol,...entry});};
  const exact=(key:string)=>{const [exchange,...parts]=key.split(':');const matches=rows.filter(r=>r.exchange===exchange&&r.tradingsymbol===parts.join(':'));return matches.length===1?matches[0]:null;};
@@ -39,6 +41,21 @@ export function buildDashboardLiveInventory(rows:KiteInstrumentMasterRow[],date:
   const collision=group.rows.some(r=>entries.some(e=>e.token===r.instrument_token));
   if(collision||identities.size!==group.rows.length||tokens.size!==group.rows.length||group.rows.some(r=>!Number.isInteger(r.instrument_token)||r.instrument_token<=0||!Number.isFinite(r.strike)||Number(r.strike)<=0)||entries.length+group.rows.length>limit){omittedExpiries.push(symbol+'|'+group.expiry);continue;}
   for(const r of group.rows)add(r,{symbol,exchange:r.exchange,lotSize:Number(r.lot_size)||undefined,role:'OPTION',expiry:group.expiry,strike:Number(r.strike),side:r.instrument_type as 'CE'|'PE'});
+ }
+ // Research stocks use spare capacity after all existing option expiry groups.
+ for(const key of new Set(supplementalStockKeys)){
+  const row=exact(key);
+  if(!row||row.instrument_type!=='EQ'||!Number.isSafeInteger(row.instrument_token)||row.instrument_token<=0){
+   missing.push(key);
+   continue;
+  }
+  const existing=entries.find(entry=>entry.token===row.instrument_token);
+  if(existing?.role==='STOCK'&&existing.label===row.tradingsymbol)continue;
+  if(existing||entries.length>=limit){
+   missing.push(key);
+   continue;
+  }
+  add(row,{role:'STOCK'});
  }
  for(const symbol of LIVE_INDICES)if(!entries.some(e=>e.symbol===symbol&&e.role==='OPTION'))missing.push(symbol+':FULL_EXPIRY_INVENTORY');
  if(entries.length>limit||new Set(entries.map(e=>e.token)).size!==entries.length)throw Error('LIVE_INVENTORY_LIMIT_OR_IDENTITY');

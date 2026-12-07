@@ -23,6 +23,7 @@ let preflightAt=0;
 let sessionRefreshQueued=false;
 let sessionCheckLog='';
 const participationRecorder=createParticipationMinuteRecorder(dbSaveParticipationMinuteOnce);
+const MASTER_V3_EXTRA_HEAVYWEIGHTS=['NSE:BHARTIARTL','NSE:LT','NSE:ITC'] as const;
 function noteSessionCheck(){const value=JSON.stringify(readKiteBrokerSessionCheck());if(value!==sessionCheckLog){sessionCheckLog=value;console.info('[DASHBOARD_LIVE_SESSION_CHECK] '+value);}}
 const enabled=()=>process.env[DASHBOARD_LIVE_ENV]?.trim().toLowerCase()==='true';
 function stop(next:string){generation++;socket?.disconnect();socket=null;store=null;pcrSampler=null;credential=null;state=next;}
@@ -47,7 +48,7 @@ export async function reconcileDashboardLiveRuntime(force=false){
   stop('CONNECTING');const attempt=generation;
   const master=await fetchH1KiteLiveInstrumentMaster({apiKey,accessToken:authority.session.accessToken,fetchImpl:((url:any,init:any)=>fetch(url,{...init,signal:AbortSignal.timeout(25000)})) as typeof fetch});
   if(attempt!==generation)return;if(!master.ready){state='INSTRUMENT_MASTER_UNAVAILABLE';return;}
-  const inventory=buildDashboardLiveInventory(master.rows,date,QUOTE_SYMBOLS);
+  const inventory=buildDashboardLiveInventory(master.rows,date,QUOTE_SYMBOLS,undefined,MASTER_V3_EXTRA_HEAVYWEIGHTS);
   if(!inventory.entries.length){state='INVENTORY_UNAVAILABLE';return;}
   const target=new DashboardLiveStore(inventory);store=target;credential=authority.session.accessToken;
   socket=new KiteWebSocketTransport({apiKey,accessToken:credential,instrumentTokens:inventory.entries.map(e=>e.token),mode:'full',broadcastObservers:false,

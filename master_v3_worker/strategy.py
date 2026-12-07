@@ -191,6 +191,16 @@ class CleanMasterV3Engine:
         self.sl_cnt.update(st.get("sl_cnt") or {})
         return True
 
+    def daily_loss_locked(self) -> bool:
+        return self.daily_core_pnl <= -MAX_DAILY_LOSS_INR
+
+    def resume(self) -> bool:
+        if self.daily_loss_locked():
+            return False
+        self.paused = False
+        self.killed = False
+        return True
+
     def _quote_ok(self, q: dict[str, Any] | None) -> bool:
         if not q:
             return False
@@ -300,7 +310,7 @@ class CleanMasterV3Engine:
                 self.daily_core_pnl += rec["pnl_real_1l"]
                 self.core_pos = None
                 actions.append({"action": "EXIT", "scope": "CORE", "trade": rec})
-                if self.daily_core_pnl <= -MAX_DAILY_LOSS_INR:
+                if self.daily_loss_locked():
                     self.paused = True
                     actions.append({"action": "MAX_LOSS_PAUSE", "daily_core_pnl": self.daily_core_pnl})
 
@@ -315,7 +325,7 @@ class CleanMasterV3Engine:
                 self.shadow_pos = None
                 actions.append({"action": "EXIT", "scope": "SHADOW", "trade": rec})
 
-        if self.paused or self.killed or feed_gap or hm >= EOD_NO_NEW_ENTRY_HM:
+        if self.paused or self.killed or self.daily_loss_locked() or feed_gap or hm >= EOD_NO_NEW_ENTRY_HM:
             return actions
 
         ce_l = [dict(q, strike=k[0]) for k, q in quotes.items() if k[1] == "CE" and self._quote_ok(q)]

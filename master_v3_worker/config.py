@@ -1,9 +1,10 @@
 """OptionPilot Pro — Clean Master V3 FINAL Configuration (v2: 1A Lock + 2A Shadow + Full Safety Guards)."""
 
 import os
-from datetime import date, timedelta, timezone
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
-IST = timezone(timedelta(hours=5, minutes=30))
+IST = ZoneInfo("Asia/Kolkata")
 
 # MANDATORY SAFETY DEFAULT: Always boots in PAPER mode unless explicitly set in Railway Variables.
 EXECUTION_MODE = os.environ.get("EXECUTION_MODE", "PAPER").strip().upper()
@@ -29,10 +30,12 @@ NIFTY_LOTS = max(1, int(os.environ.get("NIFTY_LOTS", "1")))
 SENSEX_LOTS = max(1, int(os.environ.get("SENSEX_LOTS", "1")))
 NIFTY_LOT_SIZE_OVERRIDE = int(os.environ.get("NIFTY_LOT_SIZE", "0"))
 SENSEX_LOT_SIZE_OVERRIDE = int(os.environ.get("SENSEX_LOT_SIZE", "0"))
-MAX_DAILY_LOSS_INR = float(os.environ.get("MAX_DAILY_LOSS_INR", "3500"))
+MAX_DAILY_LOSS_INR = 3500
+if float(os.environ.get("MAX_DAILY_LOSS_INR", "3500")) != MAX_DAILY_LOSS_INR:
+    raise ValueError("MAX_DAILY_LOSS_INR must be 3500 for Master V3")
 
 def get_default_lot_size(symbol: str, today: date | None = None) -> int:
-    d = today or date.today()
+    d = today or datetime.now(IST).date()
     if symbol == "NIFTY":
         return NIFTY_LOT_SIZE_OVERRIDE or 65
     if symbol == "SENSEX":
@@ -98,3 +101,4 @@ SECTOR_INDICES = [
     "NIFTY BANK", "NIFTY IT", "NIFTY FIN SERVICE",
     "NIFTY ENERGY", "NIFTY AUTO", "NIFTY FMCG",
 ]
+

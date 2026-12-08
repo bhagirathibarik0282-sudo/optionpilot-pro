@@ -20,6 +20,19 @@ class BackupTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "BACKUP_NOT_ENABLED"):
                 backup.main()
 
+    def test_database_url_is_parsed_without_cli_secrets(self):
+        with patch.dict(os.environ, {"PGHOST": "wrong", "PGSERVICE": "wrong"}, clear=True):
+            env = backup.database_env("postgresql://postgres:p%40ss@postgres.railway.internal:5432/railway?sslmode=require")
+        self.assertEqual(env["PGHOST"], "postgres.railway.internal")
+        self.assertEqual(env["PGPASSWORD"], "p@ss")
+        self.assertEqual(env["PGDATABASE"], "railway")
+        self.assertEqual(env["PGSSLMODE"], "require")
+        self.assertNotIn("PGSERVICE", env)
+        for bad in ("http://host/db", "postgresql://u:p@host/db?options=bad",
+                    "postgresql://u:p@host/db?sslmode=invalid"):
+            with self.assertRaises(RuntimeError):
+                backup.database_env(bad)
+
     def test_upload_endpoint(self):
         valid = "https://www.googleapis.com/upload/drive/v3/files?upload_id=abc"
         self.assertEqual(backup.validate_session(valid), valid)

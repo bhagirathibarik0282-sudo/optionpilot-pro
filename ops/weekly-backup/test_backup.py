@@ -78,11 +78,29 @@ class BackupTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "UPLOAD_OFFSET_MISMATCH"):
             backup.verify_resume({"Range": "bytes=0-2"}, 3)
 
+    def test_probe_does_not_dump_database(self):
+        env = {"WEEKLY_BACKUP_ENABLED":"true","BACKUP_MODE":"PROBE","BACKUP_AGE_RECIPIENT":"age1test","DATABASE_URL":"postgresql://u:p@host/db"}
+        with patch.dict(os.environ,env,clear=True), patch.object(backup,"get_token",return_value="token"), patch.object(backup,"provision_folder",return_value="folder"), patch.object(backup,"probe") as probe, patch.object(backup,"make_dump") as dump:
+            backup.main()
+            probe.assert_called_once_with("folder","token","age1test")
+            dump.assert_not_called()
+
+    def test_private_folder_gate(self):
+        good = {"id":"folder","mimeType":"application/vnd.google-apps.folder","trashed":False,"shared":False,"capabilities":{"canAddChildren":True}}
+        for shared in (False,True):
+            data=dict(good,shared=shared)
+            with patch.object(backup,"request",return_value=Response(200,data=json.dumps(data).encode())):
+                if shared:
+                    with self.assertRaisesRegex(RuntimeError,"BACKUP_FOLDER_NOT_PRIVATE_WRITABLE"):
+                        backup.private_folder("folder","token")
+                else:
+                    self.assertEqual(backup.private_folder("folder","token"),"folder")
+
     def test_readback_detects_corruption(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "archive.age"
             p.write_bytes(b"hello")
-            meta = {"id": "abc", "name": p.name, "size": "5", "parents": ["folder"], "trashed": False}
+            meta = {"id": "abc", "name": p.name, "size": "5", "parents": ["folder"], "trashed": False, "shared": False}
             for payload in (b"hello", b"wrong"):
                 responses = [Response(200, data=json.dumps(meta).encode()), Response(200, data=payload)]
                 with patch.object(backup, "request", side_effect=responses):

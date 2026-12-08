@@ -19,6 +19,8 @@ from .test_snapshot_source import CSV
 EXPIRY=NOW.replace(day=23,hour=15,minute=30)
 P=replace(C,tradingsymbol='BANKNIFTY_TEST_PE',instrument_token=102,option_type='PE')
 BASE=NOW-timedelta(seconds=180)
+PREOPEN=NOW.replace(hour=9, minute=17)
+OPENING=NOW.replace(hour=9, minute=18)
 
 def event_at(contract,ts,iv=21,premium=None,oi=1000):
     years=(EXPIRY-ts).total_seconds()/(365*86400)
@@ -30,6 +32,10 @@ def event_at(contract,ts,iv=21,premium=None,oi=1000):
             exchangeTimestamp=ts.isoformat(),marketDepth=dict(buy=[dict(price=px-.05,quantity=30,orders=1)]+deepcopy(empty),sell=[dict(price=px,quantity=30,orders=1)]+deepcopy(empty))),
         market_context=dict(symbol='BANKNIFTY',vwap_basis='NEAR_FUTURES_AVERAGE_PRICE',comparison_policy='LEGACY_SPOT_VS_NEAR_FUTURES_AVERAGE',
             spot_ltp=62100,vwap=62000,spot_ts=ts.isoformat(),vwap_ts=ts.isoformat()))
+
+def opening_events(make_event=event_at, iv=20):
+    return [make_event(C, PREOPEN, iv=iv), make_event(C, OPENING, iv=iv), make_event(P, OPENING, iv=iv)]
+
 
 class LiveSignalTests(unittest.TestCase):
     def setUp(self):
@@ -128,7 +134,7 @@ class LiveSignalTests(unittest.TestCase):
             try:
                 store.migrate();store.acquire();engine=OrderStateMachine(self.cfg,store)
                 bridge=OptionPilotLiveBridge(engine,self.master,require_iv_evidence=True,derive_live_signals=True)
-                for e in [event_at(C,BASE,iv=20),event_at(P,BASE,premium=600,oi=1100),event_at(C,NOW),event_at(P,NOW,premium=580,oi=1000)]:
+                for e in opening_events() + [event_at(C,BASE,iv=20),event_at(P,BASE,premium=600,oi=1100),event_at(C,NOW),event_at(P,NOW,premium=580,oi=1000)]:
                     from .domain import timestamp
                     bridge.consume(e,timestamp(e['receive_ts']))
                 self.assertEqual(engine.active['state'],'ENTRY_PENDING')
@@ -137,8 +143,25 @@ class LiveSignalTests(unittest.TestCase):
                 self.assertEqual(engine.active['state'],'OPEN');self.assertEqual(engine.active['filled_qty'],30)
                 rows=store.connection.execute('SELECT payload FROM bnf_shadow_event_v1 WHERE scope=?',(store.scope,)).fetchall()
                 intents=[json.loads(r[0]) for r in rows if json.loads(r[0])['kind']=='ENTRY_INTENT_RECORDED_AND_PAPER_ORDER_CREATED']
-                self.assertEqual(intents[0]['details']['iv_quality_receipt']['opposite_evidence']['current']['oi'],1000)
+                receipt = intents[0]['details']['iv_quality_receipt']
+                self.assertEqual(receipt['opposite_evidence']['current']['oi'],1000)
+                self.assertEqual(receipt['iv_crush_gate']['reason'], 'PASS_IV_CRUSH_GATE')
             finally:store.close()
+
+    def test_live_bridge_blocks_qualified_buy_when_opening_iv_is_crushed(self):
+        class Engine:
+            cfg = BNFConfig()
+            def on_tick(self, tick, now):
+                return None
+            def on_signal(self, *args, **kwargs):
+                raise AssertionError('vetoed signal reached entry')
+        bridge = OptionPilotLiveBridge(Engine(), self.master, require_iv_evidence=True, derive_live_signals=True)
+        for event in opening_events(iv=22) + [event_at(C, BASE, iv=20), event_at(P, BASE, premium=600, oi=1100),
+                                            event_at(C, NOW, iv=21), event_at(P, NOW, premium=580, oi=1000)]:
+            from .domain import timestamp
+            bridge.consume(event, timestamp(event['receive_ts']))
+        self.assertEqual(bridge.producer.iv_gate_reason, 'VETO_FIXED_STRIKE_IV_CRUSH')
+        self.assertEqual(bridge.producer.iv_gate_vetoes, 1)
 
     def test_source_reset_restarts_warmup_without_inventing_history(self):
         self.seed();self.producer.reset();self.assertEqual(self.complete(),[])
@@ -158,3 +181,5 @@ class LiveSignalTests(unittest.TestCase):
         with self.assertRaises(ValueError):OptionPilotLiveBridge(Engine(),self.master,derive_live_signals=True)
 
 if __name__=='__main__':unittest.main()
+
+

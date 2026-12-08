@@ -3,6 +3,7 @@ import { createSchemaContractDebugApp } from '../schema-contract-debug-http.ts';
 import { spawn } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
 import { createRuntimeControlPanel } from './runtime-control-panel.mjs';
+import { premarketStatus } from './optionpilot-premarket-status.mjs';
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { operatingStatus, maintenanceExpiry } from '../runtime-operating-window.ts';
@@ -157,6 +158,15 @@ const server = http.createServer(async (request, response) => {
     return;
   }
   if (path === '/ops/runtime-status') return reply(response, 200, status());
+  if (path === '/ops/premarket-status') {
+    if (request.method !== 'GET') {
+      response.setHeader('Allow', 'GET');
+      return reply(response, 405, { error: 'METHOD_NOT_ALLOWED' });
+    }
+    const runtime = status();
+    const report = await premarketStatus({ runtime, clock: now(), childPort, cookie: request.headers.cookie });
+    return reply(response, 200, report);
+  }
   if (path === '/ops/runtime-window') {
     if (request.method !== 'POST') return reply(response, 405, { error: 'POST_REQUIRED' });
     if (!authorized(request)) return reply(response, 401, { error: 'UNAUTHORIZED' });

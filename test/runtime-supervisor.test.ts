@@ -28,6 +28,11 @@ async function harness(t: any, iso: string) {
 test('off-hours deploy has explicit maintenance health; app stays stopped', async t => {
   const { instance, url } = await harness(t, '2026-10-28T15:00:00Z');
   assert.equal(instance.status().running, false);
+  const premarket = await fetch(url + '/ops/premarket-status');
+  assert.equal(premarket.status, 200);
+  assert.equal(premarket.headers.get('cache-control'), 'no-store');
+  assert.deepEqual((await premarket.json()).blockers, ['OUTSIDE_OPERATING_HOURS']);
+  assert.equal((await fetch(url + '/ops/premarket-status', { method: 'POST' })).status, 405);
   const health = await fetch(`${url}/health`); assert.equal(health.status, 200);
   assert.equal((await health.json()).mode, 'SUPERVISOR');
   const archive=await fetch(url);assert.equal(archive.status, 200);

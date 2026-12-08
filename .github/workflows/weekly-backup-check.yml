@@ -1,0 +1,42 @@
+name: Weekly backup verification
+on:
+  pull_request:
+    paths:
+      - 'ops/weekly-backup/**'
+      - '.github/workflows/weekly-backup-check.yml'
+permissions:
+  contents: read
+jobs:
+  isolated-backup-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Offline protocol tests
+        run: cd ops/weekly-backup && python3 -m unittest -v
+      - name: Build worker and test actual encrypted export and restore
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build -f ops/weekly-backup/Dockerfile -t optionpilot-backup-test .
+          docker network create backup-ci
+          trap 'docker rm -f backup-ci-db >/dev/null 2>&1 || true; docker network rm backup-ci >/dev/null 2>&1 || true' EXIT
+          docker run -d --name backup-ci-db --network backup-ci -e POSTGRES_PASSWORD=ci-only-password postgres:18-bookworm
+          for i in $(seq 1 60); do
+            if docker exec backup-ci-db pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          docker exec backup-ci-db psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE TABLE proof (id int PRIMARY KEY, value text); INSERT INTO proof VALUES (1,'backup-proof'),(2,'restore-proof');"
+          docker run --rm --network backup-ci --entrypoint /bin/bash optionpilot-backup-test -ceu '
+            export PGHOST=backup-ci-db PGUSER=postgres PGPASSWORD=ci-only-password PGDATABASE=postgres
+            export TEST_DATABASE_URL=postgresql://postgres:ci-only-password@backup-ci-db/postgres
+            age-keygen -pq -o /tmp/ci-identity >/dev/null 2>&1
+            export RECIPIENT=$(age-keygen -y /tmp/ci-identity)
+            PYTHONPATH=/opt/optionpilot python3 -c "import backup,os; from pathlib import Path; backup.make_dump(Path(\"/tmp/proof.dump.age\"),os.environ[\"RECIPIENT\"],os.environ[\"TEST_DATABASE_URL\"])"
+            age -d -i /tmp/ci-identity -o /tmp/proof.dump /tmp/proof.dump.age
+            pg_restore --list /tmp/proof.dump >/dev/null
+            createdb restored
+            pg_restore -d restored --exit-on-error --no-owner --no-privileges /tmp/proof.dump
+            test "$(PGDATABASE=restored psql -Atc "SELECT count(*) FROM proof WHERE value IN ('"'"'backup-proof'"'"','"'"'restore-proof'"'"')")" = 2
+            echo ENCRYPTED_RESTORE_TEST_OK
+          '

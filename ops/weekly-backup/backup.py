@@ -163,11 +163,11 @@ def verify(file_id, path, folder, token, digest):
         raise RuntimeError("INVALID_FILE_ID")
     auth = {"Authorization": "Bearer " + token}
     url = API + "/drive/v3/files/" + file_id
-    with request(url + "?fields=id,name,size,sha256Checksum,parents,trashed", headers=auth) as response:
+    with request(url + "?fields=id,name,size,sha256Checksum,parents,trashed,shared", headers=auth) as response:
         meta = json.load(response)
     size = path.stat().st_size
     if (meta.get("id") != file_id or meta.get("name") != path.name or meta.get("trashed") is not False
-        or folder not in meta.get("parents", []) or int(meta.get("size", -1)) != size
+        or meta.get("shared") is not False or folder not in meta.get("parents", []) or int(meta.get("size", -1)) != size
         or (meta.get("sha256Checksum") and meta["sha256Checksum"] != digest)):
         raise RuntimeError("DRIVE_METADATA_MISMATCH")
     h = hashlib.sha256()
@@ -180,25 +180,71 @@ def verify(file_id, path, folder, token, digest):
         raise RuntimeError("DRIVE_READBACK_MISMATCH")
     return count
 
+def private_folder(folder, token):
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", folder):
+        raise RuntimeError("INVALID_FOLDER_ID")
+    fields = urlencode({"fields":"id,mimeType,trashed,shared,capabilities(canAddChildren)"})
+    try:
+        with request(API + "/drive/v3/files/" + folder + "?" + fields,
+                     headers={"Authorization":"Bearer " + token}) as response:
+            info = json.load(response)
+    except RuntimeError as exc:
+        raise RuntimeError("FOLDER_" + str(exc)) from None
+    if (info.get("id") != folder or info.get("mimeType") != "application/vnd.google-apps.folder"
+        or info.get("trashed") is not False or info.get("shared") is not False
+        or not info.get("capabilities", {}).get("canAddChildren")):
+        raise RuntimeError("BACKUP_FOLDER_NOT_PRIVATE_WRITABLE")
+    return folder
+
+def provision_folder(token):
+    # Only in explicit PROBE mode. App-created folder works with narrow drive.file scope.
+    auth = {"Authorization":"Bearer " + token}
+    q = "trashed = false and mimeType = 'application/vnd.google-apps.folder' and appProperties has { key='optionpilotRole' and value='weeklyBackupV1' }"
+    params = urlencode({"q":q,"fields":"nextPageToken,files(id)","pageSize":100})
+    with request(API + "/drive/v3/files?" + params, headers=auth) as response:
+        result = json.load(response)
+    files = result.get("files", [])
+    if result.get("nextPageToken") or len(files)>1:
+        raise RuntimeError("AMBIGUOUS_BACKUP_FOLDERS")
+    if files:
+        return private_folder(files[0]["id"],token)
+    body = json.dumps({"name":"OptionPilot Weekly Encrypted Backups",
+                       "mimeType":"application/vnd.google-apps.folder",
+                       "appProperties":{"optionpilotRole":"weeklyBackupV1"}}).encode()
+    with request(API + "/drive/v3/files?fields=id", "POST",
+                 dict(auth, **{"Content-Type":"application/json"}), body) as response:
+        folder = json.load(response)["id"]
+    return private_folder(folder,token)
+
+def probe(folder, token, recipient):
+    with tempfile.TemporaryDirectory(prefix="optionpilot-backup-probe-") as tmp:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        path = Path(tmp) / ("optionpilot-backup-probe-" + stamp + ".age")
+        with path.open("xb") as target:
+            subprocess.run(["age","-r",recipient], input=b"OptionPilot encrypted cloud backup probe v1",
+                           stdout=target, stderr=subprocess.DEVNULL, check=True, timeout=30)
+        digest = sha256(path)
+        file_id = upload(path,folder,token,digest)
+        size = verify(file_id,path,folder,token,digest)
+        print(json.dumps({"status":"PROBE_DRIVE_READBACK_VERIFIED","folder_id":folder,
+                          "file_id":file_id,"bytes":size,"sha256":digest}),flush=True)
+
 def main():
     if os.environ.get("WEEKLY_BACKUP_ENABLED") != "true":
         raise RuntimeError("BACKUP_NOT_ENABLED")
     recipient = required("BACKUP_AGE_RECIPIENT")
-    folder = required("GOOGLE_DRIVE_BACKUP_FOLDER_ID")
     db = required("DATABASE_URL")
-    # Check OAuth and folder access before expensive export. No sharing changes.
+    mode = os.environ.get("BACKUP_MODE","FULL")
+    if mode not in ("PROBE","FULL"):
+        raise RuntimeError("INVALID_BACKUP_MODE")
     token = get_token()
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", folder):
-        raise RuntimeError("INVALID_FOLDER_ID")
-    try:
-        with request(API + "/drive/v3/files/" + folder + "?fields=id,mimeType,trashed,shared,capabilities(canAddChildren)",
-                     headers={"Authorization": "Bearer " + token}) as response:
-            info = json.load(response)
-    except RuntimeError as exc:
-        raise RuntimeError("FOLDER_" + str(exc)) from None
-    if (info.get("mimeType") != "application/vnd.google-apps.folder" or info.get("trashed")
-        or info.get("shared") is not False or not info.get("capabilities", {}).get("canAddChildren")):
-        raise RuntimeError("BACKUP_FOLDER_NOT_WRITABLE")
+    if mode == "PROBE":
+        # Do not read or export production market data in the preflight.
+        folder = provision_folder(token)
+        probe(folder,token,recipient)
+        return
+    # FULL never creates or guesses a folder. Use the independently verified probe folder.
+    folder = private_folder(required("GOOGLE_DRIVE_BACKUP_FOLDER_ID"),token)
     with tempfile.TemporaryDirectory(prefix="optionpilot-backup-") as tmp:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         path = Path(tmp) / ("optionpilot-full-" + stamp + ".dump.age")

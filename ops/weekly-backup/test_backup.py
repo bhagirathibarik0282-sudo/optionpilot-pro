@@ -33,6 +33,17 @@ class BackupTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 backup.database_env(bad)
 
+    def test_oauth_failure_is_stage_specific(self):
+        with patch.dict(os.environ, {"GOOGLE_CLIENT_ID":"ci-client","GOOGLE_CLIENT_SECRET":"ci-secret"}, clear=True):
+            with patch.object(backup, "connected_refresh_token", return_value="ci-token"), patch.object(backup, "request", side_effect=RuntimeError("HTTP_400")):
+                with self.assertRaisesRegex(RuntimeError, "OAUTH_HTTP_400"):
+                    backup.get_token()
+
+    def test_unresolved_reference_is_rejected(self):
+        with patch.dict(os.environ, {"GOOGLE_CLIENT_ID":"${{service.GOOGLE_CLIENT_ID}}"}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "MISSING_OR_UNRESOLVED_GOOGLE_CLIENT_ID"):
+                backup.required("GOOGLE_CLIENT_ID")
+
     def test_upload_endpoint(self):
         valid = "https://www.googleapis.com/upload/drive/v3/files?upload_id=abc"
         self.assertEqual(backup.validate_session(valid), valid)

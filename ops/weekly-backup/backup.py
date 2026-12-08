@@ -8,7 +8,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlencode, urlparse, unquote, parse_qs
 from urllib.request import Request, urlopen
 
 CHUNK = 8 * 1024 * 1024
@@ -59,10 +59,26 @@ def verify_resume(headers, end):
     if not match or int(match.group(1)) != end:
         raise RuntimeError("UPLOAD_OFFSET_MISMATCH")
 
+def database_env(database_url):
+    u = urlparse(database_url)
+    if u.scheme not in ("postgres", "postgresql") or not u.hostname or not u.username or not u.path[1:] or u.password is None or u.fragment:
+        raise RuntimeError("INVALID_DATABASE_URL")
+    query = parse_qs(u.query, strict_parsing=True)
+    if set(query) - {"sslmode"} or any(len(v) != 1 for v in query.values()):
+        raise RuntimeError("UNSUPPORTED_DATABASE_URL_OPTIONS")
+    sslmode = query.get("sslmode", ["prefer"])[0]
+    if sslmode not in ("disable", "allow", "prefer", "require", "verify-ca", "verify-full"):
+        raise RuntimeError("INVALID_DATABASE_SSLMODE")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
+    env.update(PGHOST=u.hostname, PGPORT=str(u.port or 5432), PGUSER=unquote(u.username),
+               PGPASSWORD=unquote(u.password), PGDATABASE=unquote(u.path[1:]), PGSSLMODE=sslmode,
+               PGCONNECT_TIMEOUT="15")
+    return env
+
 def make_dump(path, recipient, database_url):
     if not re.fullmatch(r"age1[0-9a-z]+", recipient):
         raise RuntimeError("INVALID_AGE_RECIPIENT")
-    env = dict(os.environ, PGDATABASE=database_url)
+    env = database_env(database_url)
     # Keep the URI out of command-line arguments. Never store plaintext dumps on disk.
     with path.open("xb") as target:
         with subprocess.Popen(["pg_dump", "--no-password", "--format=custom", "--lock-wait-timeout=5s"],
@@ -148,11 +164,11 @@ def main():
     token = get_token()
     if not re.fullmatch(r"[A-Za-z0-9_-]+", folder):
         raise RuntimeError("INVALID_FOLDER_ID")
-    with request(API + "/drive/v3/files/" + folder + "?fields=id,mimeType,trashed,capabilities(canAddChildren)",
+    with request(API + "/drive/v3/files/" + folder + "?fields=id,mimeType,trashed,shared,capabilities(canAddChildren)",
                  headers={"Authorization": "Bearer " + token}) as response:
         info = json.load(response)
     if (info.get("mimeType") != "application/vnd.google-apps.folder" or info.get("trashed")
-        or not info.get("capabilities", {}).get("canAddChildren")):
+        or info.get("shared") is not False or not info.get("capabilities", {}).get("canAddChildren")):
         raise RuntimeError("BACKUP_FOLDER_NOT_WRITABLE")
     with tempfile.TemporaryDirectory(prefix="optionpilot-backup-") as tmp:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")

@@ -1,0 +1,72 @@
+import hashlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+import backup
+
+class Response(io.BytesIO):
+    def __init__(self, code, headers=None, data=b""):
+        super().__init__(data)
+        self.code = code
+        self.headers = headers or {}
+
+class BackupTests(unittest.TestCase):
+    def test_opt_in_required(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "BACKUP_NOT_ENABLED"):
+                backup.main()
+
+    def test_upload_endpoint(self):
+        valid = "https://www.googleapis.com/upload/drive/v3/files?upload_id=abc"
+        self.assertEqual(backup.validate_session(valid), valid)
+        for bad in ["http://www.googleapis.com/upload", "https://evil.example/upload",
+                    "https://www.googleapis.com.evil.example/upload",
+                    "https://user@www.googleapis.com/upload"]:
+            with self.assertRaises(RuntimeError):
+                backup.validate_session(bad)
+
+    def test_sha(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "archive.age"
+            p.write_bytes(b"hello")
+            self.assertEqual(backup.sha256(p), hashlib.sha256(b"hello").hexdigest())
+
+    def test_upload_chunks_and_ranges(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "archive.age"
+            p.write_bytes(b"abcdefghij")
+            responses = [
+                Response(200, {"Location": "https://www.googleapis.com/upload?upload_id=test"}),
+                Response(308, {"Range": "bytes=0-3"}),
+                Response(308, {"Range": "bytes=0-7"}),
+                Response(200, data=b'{"id":"abc"}'),
+            ]
+            with patch.object(backup, "CHUNK", 4), patch.object(backup, "request", side_effect=responses) as req:
+                self.assertEqual(backup.upload(p, "folder", "token", backup.sha256(p)), "abc")
+                self.assertEqual([call.args[2]["Content-Range"] for call in req.call_args_list[1:]],
+                                 ["bytes 0-3/10", "bytes 4-7/10", "bytes 8-9/10"])
+
+    def test_wrong_offset_fails(self):
+        with self.assertRaisesRegex(RuntimeError, "UPLOAD_OFFSET_MISMATCH"):
+            backup.verify_resume({"Range": "bytes=0-2"}, 3)
+
+    def test_readback_detects_corruption(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "archive.age"
+            p.write_bytes(b"hello")
+            meta = {"id": "abc", "name": p.name, "size": "5", "parents": ["folder"], "trashed": False}
+            for payload in (b"hello", b"wrong"):
+                responses = [Response(200, data=json.dumps(meta).encode()), Response(200, data=payload)]
+                with patch.object(backup, "request", side_effect=responses):
+                    if payload == b"hello":
+                        self.assertEqual(backup.verify("abc", p, "folder", "token", backup.sha256(p)), 5)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "DRIVE_READBACK_MISMATCH"):
+                            backup.verify("abc", p, "folder", "token", backup.sha256(p))
+
+if __name__ == "__main__":
+    unittest.main()

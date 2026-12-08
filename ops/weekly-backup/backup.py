@@ -17,8 +17,8 @@ TOKEN_URL = "https://oauth2.googleapis.com/token"
 
 def required(name):
     value = os.environ.get(name, "").strip()
-    if not value:
-        raise RuntimeError("MISSING_" + name)
+    if not value or value.startswith("${{"):
+        raise RuntimeError("MISSING_OR_UNRESOLVED_" + name)
     return value
 
 def request(url, method="GET", headers=None, data=None, allow_308=False):
@@ -31,15 +31,41 @@ def request(url, method="GET", headers=None, data=None, allow_308=False):
         exc.close()
         raise RuntimeError("HTTP_" + str(code)) from None
 
+def connected_refresh_token(client_id, client_secret):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    env = database_env(required("DATABASE_URL"))
+    env["PGOPTIONS"] = "-c default_transaction_read_only=on -c statement_timeout=10000"
+    q = "SELECT payload FROM app_state_log WHERE kind='GOOGLE_DRIVE_CONNECTED_SESSION_V1' ORDER BY payload->>'connectedAt' DESC, id DESC LIMIT 1"
+    result = subprocess.run(["psql", "-X", "-A", "-t", "-w", "-v", "ON_ERROR_STOP=1", "-c", q],
+                            env=env, capture_output=True, check=True, timeout=30)
+    if not result.stdout.strip():
+        return required("GOOGLE_REFRESH_TOKEN")
+    obj = json.loads(result.stdout)
+    if obj.get("version") != "GOOGLE_DRIVE_CONNECTED_SESSION_V1" or obj.get("clientFingerprint") != hashlib.sha256(client_id.encode()).hexdigest():
+        raise RuntimeError("CONNECTED_SESSION_CLIENT_MISMATCH")
+    parts = obj["refreshTokenEncrypted"].split(":")
+    if len(parts) != 3 or not re.fullmatch(r"[0-9a-fA-F]{24}",parts[0]) or not re.fullmatch(r"[0-9a-fA-F]{32}",parts[1]) or not re.fullmatch(r"(?:[0-9a-fA-F]{2})+",parts[2]):
+        raise RuntimeError("CONNECTED_SESSION_FORMAT_INVALID")
+    iv, tag, ciphertext = map(bytes.fromhex, parts)
+    token = AESGCM(hashlib.sha256(client_secret.encode()).digest()).decrypt(iv, ciphertext+tag, None).decode()
+    if not token:
+        raise RuntimeError("CONNECTED_SESSION_EMPTY")
+    return token
+
 def get_token():
+    client_id = required("GOOGLE_CLIENT_ID")
+    client_secret = required("GOOGLE_CLIENT_SECRET")
     data = urlencode({
-        "client_id": required("GOOGLE_CLIENT_ID"),
-        "client_secret": required("GOOGLE_CLIENT_SECRET"),
-        "refresh_token": required("GOOGLE_REFRESH_TOKEN"),
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "refresh_token": connected_refresh_token(client_id, client_secret),
         "grant_type": "refresh_token",
     }).encode()
-    with request(TOKEN_URL, "POST", {"Content-Type": "application/x-www-form-urlencoded"}, data) as response:
-        return json.load(response)["access_token"]
+    try:
+        with request(TOKEN_URL, "POST", {"Content-Type": "application/x-www-form-urlencoded"}, data) as response:
+            return json.load(response)["access_token"]
+    except RuntimeError as exc:
+        raise RuntimeError("OAUTH_" + str(exc)) from None
 
 def sha256(path):
     h = hashlib.sha256()
@@ -164,9 +190,12 @@ def main():
     token = get_token()
     if not re.fullmatch(r"[A-Za-z0-9_-]+", folder):
         raise RuntimeError("INVALID_FOLDER_ID")
-    with request(API + "/drive/v3/files/" + folder + "?fields=id,mimeType,trashed,shared,capabilities(canAddChildren)",
-                 headers={"Authorization": "Bearer " + token}) as response:
-        info = json.load(response)
+    try:
+        with request(API + "/drive/v3/files/" + folder + "?fields=id,mimeType,trashed,shared,capabilities(canAddChildren)",
+                     headers={"Authorization": "Bearer " + token}) as response:
+            info = json.load(response)
+    except RuntimeError as exc:
+        raise RuntimeError("FOLDER_" + str(exc)) from None
     if (info.get("mimeType") != "application/vnd.google-apps.folder" or info.get("trashed")
         or info.get("shared") is not False or not info.get("capabilities", {}).get("canAddChildren")):
         raise RuntimeError("BACKUP_FOLDER_NOT_WRITABLE")

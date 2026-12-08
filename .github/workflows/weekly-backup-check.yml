@@ -30,7 +30,7 @@ jobs:
           docker run --rm --network backup-ci --entrypoint /bin/bash optionpilot-backup-test -ceu '
             export PGHOST=backup-ci-db PGUSER=postgres PGPASSWORD=ci-only-password PGDATABASE=postgres
             export TEST_DATABASE_URL=postgresql://postgres:ci-only-password@backup-ci-db/postgres
-            age-keygen -o /tmp/ci-identity >/dev/null 2>&1
+            age-keygen -pq -o /tmp/ci-identity >/dev/null 2>&1
             export RECIPIENT=$(age-keygen -y /tmp/ci-identity)
             PYTHONPATH=/opt/optionpilot python3 -c "import backup,os; from pathlib import Path; backup.make_dump(Path(\"/tmp/proof.dump.age\"),os.environ[\"RECIPIENT\"],os.environ[\"TEST_DATABASE_URL\"])"
             age -d -i /tmp/ci-identity -o /tmp/proof.dump /tmp/proof.dump.age

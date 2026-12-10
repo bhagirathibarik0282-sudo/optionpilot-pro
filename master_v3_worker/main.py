@@ -1,13 +1,14 @@
 """OptionPilot Pro — Clean Master V3 FINAL Railway Worker (v2: 8:50 AM 1-Tap Login + Auto Lot + Crash Recovery + 3:20 PM EOD)."""
 
 import logging
+import queue
 import threading
 import time
 from datetime import date, datetime
 from typing import Any
 
 import requests
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, RedirectResponse
 from kiteconnect import KiteConnect, KiteTicker
 
@@ -20,9 +21,9 @@ from config import (
 )
 from db import (
     get_trades_by_date, init_db, load_json_state, load_kv, save_json_state,
-    save_kv, save_trade,
+    save_kv, save_trade, load_causal_state, save_causal_snapshot,
 )
-from strategy import Causal5mEngine, CleanMasterV3Engine
+from strategy import CAUSAL_SYMBOLS, Causal5mEngine, CleanMasterV3Engine
 
 app = FastAPI(title="OptionPilot Clean Master V3 Worker (v2 FINAL)", telemetry={"logs": False})
 logger = logging.getLogger("uvicorn.error")
@@ -81,6 +82,11 @@ class WorkerRuntime:
         self.kite: KiteConnect | None = None
         self.kws: KiteTicker | None = None
         self.causal: Causal5mEngine | None = None
+        self.causal_lock = threading.Lock()
+        self.boot_lock = threading.Lock()
+        self.causal_writes = queue.Queue()
+        self.causal_feed = None
+        self.archive_day = ""
         self.connected = False
         self.last_tick_ist = "NEVER"
         self.reminder_sent_date = ""
@@ -95,6 +101,104 @@ class WorkerRuntime:
         save_json_state("engine_state", self.engine.export_state())
 
     def boot_kite(self, access_token: str) -> str:
+        with self.boot_lock:
+            return self._boot_kite(access_token)
+
+    def queue_causal(self, state):
+        archive = self.archive_day == state["trade_date"]
+        self.causal_writes.put_nowait((state, archive))
+
+    def write_causal_loop(self):
+        while True:
+            state, archive = self.causal_writes.get()
+            while True:
+                try:
+                    save_causal_snapshot(state, archive)
+                    break
+                except Exception:
+                    logger.exception("Causal checkpoint write failed, retrying")
+                    time.sleep(3)
+            self.causal_writes.task_done()
+
+    def restore_causal(self, day, pdc):
+        state = load_causal_state(day)
+        with self.causal_lock:
+            if self.causal is None or self.causal.trade_date != day:
+                self.causal = Causal5mEngine(pdc, day, self.queue_causal)
+                self.causal.restore(state)
+            self.causal.pdc.update({s: v for s, v in pdc.items() if s not in self.causal.pdc})
+
+    def causal_clock(self, now):
+        with self.causal_lock:
+            engine = self.causal
+            if not engine:
+                return
+            engine.flush(now)
+            if now >= engine.session_end and self.archive_day != engine.trade_date:
+                self.archive_day = engine.trade_date
+                self.queue_causal(engine.snapshot())
+
+    def repair_causal_loop(self):
+        while True:
+            try:
+                self.repair_causal()
+            except Exception:
+                logger.exception("Kite causal candle recovery failed, retrying")
+            time.sleep(60)
+
+    def repair_causal(self):
+        now = datetime.now(IST)
+        with self.causal_lock:
+            feed = self.causal_feed
+            if not feed:
+                return
+            kite, engine, tokens = feed
+            if engine.trade_date != now.date().isoformat():
+                return
+            # Leave the just-ended bucket to the live flush before requesting gaps.
+            engine.flush(now.timestamp() - 2)
+            gaps = engine.gaps(now.timestamp() - 2)
+            missing_pdc = [s for s in CAUSAL_SYMBOLS if not engine.pdc.get(s)]
+        if missing_pdc:
+            quotes = kite.ohlc(["NSE:" + s for s in missing_pdc])
+            with self.causal_lock:
+                updated = False
+                for sym in missing_pdc:
+                    close = quotes.get("NSE:" + sym, {}).get("ohlc", {}).get("close")
+                    if close and close > 0 and not engine.pdc.get(sym):
+                        engine.pdc[sym] = float(close)
+                        updated = True
+                if updated:
+                    engine.rebuild()
+                    self.queue_causal(engine.snapshot())
+        recovered = {}
+        for sym, ends in gaps.items():
+            if not ends or sym not in tokens:
+                continue
+            start = datetime.fromtimestamp(ends[0] - 300, IST)
+            stop = datetime.fromtimestamp(ends[-1] - 300, IST)
+            try:
+                candles = kite.historical_data(tokens[sym], start, stop, "5minute")
+            except Exception:
+                logger.exception("Kite historical candles unavailable for %s", sym)
+                time.sleep(0.36)
+                continue
+            rows = {}
+            for candle in candles:
+                dt = candle["date"]
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=IST)
+                end = int(dt.timestamp()) + 300
+                if end in ends:
+                    rows[end] = {k: float(candle[k]) for k in ("high", "low", "close")}
+                    rows[end]["source"] = "KiteHistorical"
+            recovered[sym] = rows
+            time.sleep(0.36)
+        with self.causal_lock:
+            if self.causal is engine:
+                engine.merge_history(recovered)
+
+    def _boot_kite(self, access_token: str) -> str:
         if not KITE_API_KEY:
             return "KITE_API_KEY missing in Railway Variables."
         self.kite = KiteConnect(api_key=KITE_API_KEY)
@@ -105,11 +209,10 @@ class WorkerRuntime:
         ohlc_keys = [f"NSE:{s}" for s in hw_syms + SECTOR_INDICES] + ["NSE:NIFTY 50", "BSE:SENSEX"]
         ohlc_data = self.kite.ohlc(ohlc_keys)
         pdc_map = {k.split(":", 1)[1]: float(v["ohlc"]["close"]) for k, v in ohlc_data.items() if v.get("ohlc", {}).get("close", 0) > 0}
-        self.causal = Causal5mEngine(pdc_map)
-
-        today_d = date.today()
+        today_d = datetime.now(IST).date()
+        self.restore_causal(today_d.isoformat(), {s: pdc_map[s] for s in CAUSAL_SYMBOLS if s in pdc_map})
         tokens: list[int] = []
-        self.token_to_meta.clear()
+        token_to_meta = {}
         self.tradingsymbol_map.clear()
 
         nse_inst = self.kite.instruments("NSE")
@@ -123,13 +226,13 @@ class WorkerRuntime:
                 tok = int(r["instrument_token"])
                 tokens.append(tok)
                 kind = "SPOT" if r["tradingsymbol"] == "NIFTY 50" else "CAUSAL"
-                self.token_to_meta[tok] = {"kind": kind, "symbol": "NIFTY" if kind == "SPOT" else r["tradingsymbol"]}
+                token_to_meta[tok] = {"kind": kind, "symbol": "NIFTY" if kind == "SPOT" else r["tradingsymbol"]}
 
         for r in bse_inst:
             if r["tradingsymbol"] == "SENSEX":
                 tok = int(r["instrument_token"])
                 tokens.append(tok)
-                self.token_to_meta[tok] = {"kind": "SPOT", "symbol": "SENSEX"}
+                token_to_meta[tok] = {"kind": "SPOT", "symbol": "SENSEX"}
                 break
 
         def subscribe_options(insts, sym, exch, dte_rng, spot_ref, step, band, env_override):
@@ -155,7 +258,7 @@ class WorkerRuntime:
                     if center == 0 or abs(st - center) <= band:
                         tok = int(r["instrument_token"])
                         tokens.append(tok)
-                        self.token_to_meta[tok] = {"kind": "OPT", "symbol": sym, "strike": st, "side": r["instrument_type"]}
+                        token_to_meta[tok] = {"kind": "OPT", "symbol": sym, "strike": st, "side": r["instrument_type"]}
                         self.tradingsymbol_map[(sym, st, r["instrument_type"])] = (exch, r["tradingsymbol"])
 
         subscribe_options(nfo_inst, "NIFTY", "NFO", NIFTY_DTE_RANGE, pdc_map.get("NIFTY 50", 0), 50, 600, NIFTY_LOT_SIZE_OVERRIDE)
@@ -166,9 +269,18 @@ class WorkerRuntime:
                 self.kws.close()
             except Exception:
                 pass
+        with self.causal_lock:
+            self.causal.mark_interruption(time.time())
+            self.token_to_meta = token_to_meta
+            causal_tokens = {m["symbol"]: t for t, m in token_to_meta.items() if m["kind"] == "CAUSAL"}
+            self.causal_feed = (self.kite, self.causal, causal_tokens)
         self.kws = KiteTicker(KITE_API_KEY, access_token)
 
         def on_connect(ws, _resp):
+            if ws is not self.kws:
+                return
+            with self.causal_lock:
+                self.causal.mark_interruption(time.time())
             ws.subscribe(tokens)
             ws.set_mode(ws.MODE_FULL, tokens)
             self.connected = True
@@ -180,15 +292,18 @@ class WorkerRuntime:
             )
 
         def on_ticks(_ws, ticks):
+            if _ws is not self.kws:
+                return
             now_ep = time.time()
             self.last_tick_ist = datetime.fromtimestamp(now_ep, IST).strftime("%H:%M:%S")
             for tk in ticks:
-                meta = self.token_to_meta.get(tk["instrument_token"])
+                meta = token_to_meta.get(tk["instrument_token"])
                 if not meta:
                     continue
                 ltp = float(tk.get("last_price") or 0.0)
                 if meta["kind"] == "CAUSAL" and self.causal:
-                    self.causal.on_tick(meta["symbol"], ltp, now_ep)
+                    with self.causal_lock:
+                        self.causal.on_tick(meta["symbol"], ltp, now_ep)
                 elif meta["kind"] == "SPOT" and ltp > 0:
                     self.latest_spot[meta["symbol"]] = ltp
                 elif meta["kind"] == "OPT":
@@ -205,6 +320,10 @@ class WorkerRuntime:
                     }
 
         def on_close(_ws, _code, _reason):
+            if _ws is not self.kws:
+                return
+            with self.causal_lock:
+                self.causal.mark_interruption(time.time())
             self.connected = False
 
         self.kws.on_connect = on_connect
@@ -251,6 +370,7 @@ class WorkerRuntime:
             day_str = now.strftime("%Y-%m-%d")
             hm = now.hour * 100 + now.minute
 
+            self.causal_clock(now.timestamp())
             if day_str != self.today:
                 self.today = day_str
                 self.engine = CleanMasterV3Engine(self.today)
@@ -276,13 +396,15 @@ class WorkerRuntime:
             last_min = cur_min
             t_ep = time.time()
             changed = False
+            with self.causal_lock:
+                causal_signals = dict(self.causal.latest_signals)
             for sym in ("SENSEX", "NIFTY"):
                 if sym not in self.latest_spot or sym not in self.active_expiry:
                     continue
                 exp_s, dte = self.active_expiry[sym]
                 acts = self.engine.on_minute_snapshot(
                     sym, t_ep, self.latest_spot[sym], None, exp_s, dte,
-                    dict(self.latest_quotes[sym]), self.causal.latest_signals,
+                    dict(self.latest_quotes[sym]), causal_signals,
                 )
                 for a in acts:
                     changed = True
@@ -403,6 +525,15 @@ def telegram_poll_loop() -> None:
 @app.on_event("startup")
 def on_startup() -> None:
     init_db()
+    threading.Thread(target=rt.write_causal_loop, daemon=True).start()
+    state = load_json_state("causal5m_current")
+    if state:
+        if state["trade_date"] == rt.today:
+            rt.causal = Causal5mEngine({}, rt.today, rt.queue_causal)
+            rt.causal.restore(state)
+        elif not load_json_state("causal5m_eod:" + state["trade_date"]):
+            save_causal_snapshot(state, archive=True)
+    threading.Thread(target=rt.repair_causal_loop, daemon=True).start()
     restored = rt.engine.restore_state(load_json_state("engine_state"))
     saved_tok = load_kv("kite_access_token") if load_kv("kite_token_date") == rt.today else None
     tok = saved_tok or KITE_ACCESS_TOKEN
@@ -418,6 +549,12 @@ def on_startup() -> None:
         )
     threading.Thread(target=rt.minute_loop, daemon=True).start()
     threading.Thread(target=telegram_poll_loop, daemon=True).start()
+
+
+@app.on_event("shutdown")
+def flush_causal_writes() -> None:
+    rt.causal_clock(time.time())
+    rt.causal_writes.join()
 
 
 @app.get("/health")
@@ -445,6 +582,15 @@ def kite_callback(request_token: str = Query(...), status: str = Query("success"
     except Exception as e:
         tg_send(f"❌ Callback login error: {e}")
         return f"<h3>❌ Login failed: {e}</h3>"
+
+
+@app.get("/eod/causal5m")
+def causal_eod(d: date | None = None):
+    day = (d or datetime.now(IST).date()).isoformat()
+    payload = load_json_state("causal5m_eod:" + day)
+    if payload is None:
+        raise HTTPException(status_code=404, detail="No causal EOD archive for " + day)
+    return payload
 
 
 @app.get("/eod", response_class=HTMLResponse)

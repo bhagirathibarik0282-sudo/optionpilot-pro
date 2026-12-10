@@ -1,5 +1,8 @@
 """OptionPilot Pro — Clean Master V3 FINAL Railway Worker (v2: 8:50 AM 1-Tap Login + Auto Lot + Crash Recovery + 3:20 PM EOD)."""
 
+import hashlib
+import hmac
+import os
 import logging
 import queue
 import threading
@@ -13,7 +16,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from kiteconnect import KiteConnect, KiteTicker
 
 from config import (
-    BFO_LIMIT_BUFFER_PCT, EOD_SUMMARY_HM, EXECUTION_MODE, IST, KITE_API_KEY,
+    DATABASE_URL, BFO_LIMIT_BUFFER_PCT, EOD_SUMMARY_HM, EXECUTION_MODE, IST, KITE_API_KEY,
     KITE_API_SECRET, KITE_ACCESS_TOKEN, MAX_DAILY_LOSS_INR, MORNING_LOGIN_REMINDER_HM,
     NIFTY_DTE_RANGE, NIFTY_HW_WEIGHTS, NIFTY_LOT_SIZE_OVERRIDE, PUBLIC_BASE_URL,
     SECTOR_INDICES, SENSEX_DTE_RANGE, SENSEX_HW_WEIGHTS, SENSEX_LOT_SIZE_OVERRIDE,
@@ -75,6 +78,47 @@ def kite_login_url() -> str:
     return f"https://kite.zerodha.com/connect/login?v=3&api_key={KITE_API_KEY}" if KITE_API_KEY else ""
 
 
+def dashboard_session():
+    """Read the dashboard authority without copying its token into worker storage."""
+    import psycopg2
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    url = os.getenv("KITE_AUTHORITY_DATABASE_URL") or DATABASE_URL
+    key = os.getenv("KITE_SESSION_ENCRYPTION_KEY", "").strip()
+    if not url:
+        return "DATABASE_REQUIRED", None
+    try:
+        conn = psycopg2.connect(url, connect_timeout=5,
+                                options="-c default_transaction_read_only=on -c statement_timeout=3000")
+        try:
+            with conn, conn.cursor() as cur:
+                cur.execute("SELECT access_token_ciphertext,session_id_fingerprint,user_id,token_fingerprint "
+                            "FROM public.kite_session_authority WHERE authority_id=%s AND expires_at>now() "
+                            "AND session_id_fingerprint IS NOT NULL", ("primary",))
+                row = cur.fetchone()
+        finally:
+            conn.close()
+    except psycopg2.errors.UndefinedTable:
+        return "AUTHORITY_TABLE_MISSING", None
+    except psycopg2.Error:
+        return "AUTHORITY_DATABASE_UNAVAILABLE", None
+    if len(key) < 32:
+        return "ENCRYPTION_KEY_REQUIRED", None
+    if not row:
+        return "WAITING_FOR_DASHBOARD_LOGIN", None
+    try:
+        iv, tag, data = [bytes.fromhex(part) for part in row[0].split(":")]
+        if len(iv) != 12 or len(tag) != 16:
+            raise ValueError()
+        token = AESGCM(hashlib.sha256(key.encode()).digest()).decrypt(iv, data + tag, None).decode()
+        if not token or not row[1] or not row[2] or not hmac.compare_digest(
+                hashlib.sha256(token.encode()).hexdigest()[:16], row[3]):
+            raise ValueError()
+    except Exception:
+        return "AUTHORITY_INTEGRITY_FAILED", None
+    return "AVAILABLE", (row[1], row[2], token)
+
+
 class WorkerRuntime:
     def __init__(self) -> None:
         self.today = datetime.now(IST).strftime("%Y-%m-%d")
@@ -84,6 +128,8 @@ class WorkerRuntime:
         self.causal: Causal5mEngine | None = None
         self.causal_lock = threading.Lock()
         self.boot_lock = threading.Lock()
+        self.shared_session_enabled = os.getenv("MASTER_V3_DASHBOARD_SESSION", "") == "1"
+        self.session_status = "STARTING" if self.shared_session_enabled else "WORKER_LOGIN"
         self.causal_writes = queue.Queue()
         self.causal_feed = None
         self.archive_day = ""
@@ -100,7 +146,36 @@ class WorkerRuntime:
     def persist_engine_state(self) -> None:
         save_json_state("engine_state", self.engine.export_state())
 
+    def follow_dashboard_session(self):
+        if EXECUTION_MODE != "PAPER":
+            self.session_status = "PAPER_REQUIRED"
+            return
+        active = None
+        while True:
+            try:
+                status, session = dashboard_session()
+                if session is None or session[0] != active:
+                    if active is not None:
+                        self.connected = False
+                        ws, self.kws = self.kws, None
+                        with self.causal_lock:
+                            self.causal_feed = None
+                        active = None
+                        if ws:
+                            ws.close()
+                    if session is not None:
+                        identity, user, token = session
+                        with self.boot_lock:
+                            self._boot_kite(token, expected_user=user)
+                        active = identity
+                self.session_status = "DASHBOARD_SESSION_VERIFIED" if active else status
+            except Exception:
+                self.session_status = "SESSION_CONNECT_RETRY"
+            time.sleep(60)
+
     def boot_kite(self, access_token: str) -> str:
+        if self.shared_session_enabled:
+            raise RuntimeError("Use the dashboard Kite login")
         with self.boot_lock:
             return self._boot_kite(access_token)
 
@@ -198,12 +273,14 @@ class WorkerRuntime:
             if self.causal is engine:
                 engine.merge_history(recovered)
 
-    def _boot_kite(self, access_token: str) -> str:
+    def _boot_kite(self, access_token: str, expected_user: str | None = None) -> str:
         if not KITE_API_KEY:
-            return "KITE_API_KEY missing in Railway Variables."
+            raise RuntimeError("KITE_API_KEY missing in Railway Variables.")
         self.kite = KiteConnect(api_key=KITE_API_KEY)
         self.kite.set_access_token(access_token)
         profile = self.kite.profile()
+        if expected_user and profile.get("user_id") != expected_user:
+            raise RuntimeError("Dashboard Kite user mismatch")
 
         hw_syms = sorted(set(NIFTY_HW_WEIGHTS) | set(SENSEX_HW_WEIGHTS))
         ohlc_keys = [f"NSE:{s}" for s in hw_syms + SECTOR_INDICES] + ["NSE:NIFTY 50", "BSE:SENSEX"]
@@ -506,6 +583,9 @@ def telegram_poll_loop() -> None:
                     rt.persist_engine_state()
                     tg_send("🛑 KILL SWITCH ACTIVATED — no new entries until /resume.")
                 elif txt.startswith("/token "):
+                    if rt.shared_session_enabled:
+                        tg_send("Use the dashboard Kite login.")
+                        continue
                     req_tok = txt.split(" ", 1)[1].strip()
                     try:
                         k = KiteConnect(api_key=KITE_API_KEY)
@@ -537,7 +617,9 @@ def on_startup() -> None:
     restored = rt.engine.restore_state(load_json_state("engine_state"))
     saved_tok = load_kv("kite_access_token") if load_kv("kite_token_date") == rt.today else None
     tok = saved_tok or KITE_ACCESS_TOKEN
-    if tok:
+    if rt.shared_session_enabled:
+        threading.Thread(target=rt.follow_dashboard_session, daemon=True).start()
+    elif tok:
         try:
             rt.boot_kite(tok)
         except Exception as e:
@@ -559,7 +641,8 @@ def flush_causal_writes() -> None:
 
 @app.get("/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "version": "v2_FINAL", "mode": EXECUTION_MODE, "connected": rt.connected, "last_tick_ist": rt.last_tick_ist}
+    return {"ok": True, "version": "v2_FINAL", "mode": EXECUTION_MODE, "connected": rt.connected, "last_tick_ist": rt.last_tick_ist,
+            "session_status": rt.session_status}
 
 
 @app.get("/login")
@@ -569,6 +652,8 @@ def login_redirect():
 
 @app.get("/kite/callback", response_class=HTMLResponse)
 def kite_callback(request_token: str = Query(...), status: str = Query("success")) -> str:
+    if rt.shared_session_enabled:
+        return "<h3>Use the dashboard Kite login.</h3>"
     if status != "success":
         return "<h3>Kite login cancelled or failed. Please retry.</h3>"
     try:

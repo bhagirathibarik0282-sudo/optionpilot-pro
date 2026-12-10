@@ -182,3 +182,27 @@ def get_trades_by_date(trade_date: str) -> list[dict[str, Any]]:
     cur.close()
     conn.close()
     return [dict(zip(keys, r)) for r in rows]
+
+
+def load_causal_state(day):
+    state = load_json_state("causal5m_current")
+    return state if state and state["trade_date"] == day else None
+
+
+def save_causal_snapshot(state, archive=False):
+    day = state["trade_date"]
+    if day == datetime.now(IST).date().isoformat():
+        save_json_state("causal5m_current", state)
+    if archive:
+        symbols = {}
+        for symbol, rows in state["bars"].items():
+            bars = [
+                dict(bar, bar_close_ist=datetime.fromtimestamp(int(end), IST).isoformat())
+                for end, bar in sorted(rows.items(), key=lambda item: int(item[0]))
+            ]
+            symbols[symbol] = {"pdc": state["pdc"].get(symbol), "bars": bars}
+        complete = all(v["pdc"] and len(v["bars"]) == 75 and
+                       all(b["source"] != "KiteTicker-partial" for b in v["bars"])
+                       for v in symbols.values())
+        payload = {"trade_date": day, "complete": bool(complete), "causal5mBars": symbols}
+        save_kv("causal5m_eod:" + day, json.dumps(payload, separators=(",", ":")))

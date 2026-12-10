@@ -359,6 +359,33 @@ export async function runH1ReplayPairHttp(requests:readonly [H1ReplayRequest,H1R
   return runH1ReplayPairRead(requests,readReplayRows);
 }
 
+// Keep recorder rows authoritative for a session. Retention removes a whole
+// session, so filling individual gaps from an older archive would hide gaps.
+function replayOptionSourceSql(date: string, from: string, to: string): string {
+  return `option_source AS (
+    SELECT o.* FROM option_snapshot_1m o
+    WHERE o.symbol = $1 AND o.minute_bucket BETWEEN ${from} AND ${to}
+    UNION ALL
+    SELECT o.* FROM eod_archive_payloads p
+    JOIN eod_archive_runs r USING (trading_date, archive_key)
+    CROSS JOIN LATERAL jsonb_populate_recordset(NULL::option_snapshot_1m,
+      CASE WHEN jsonb_typeof(p.payload->'optionSnapshots') = 'array'
+           THEN p.payload->'optionSnapshots' ELSE '[]'::jsonb END) o
+    WHERE p.trading_date = ${date}
+      AND p.payload->>'schemaVersion' = 'EOD_ARCHIVE_V2'
+      AND p.payload->>'tradingDate' = to_char(p.trading_date, 'YYYY-MM-DD')
+      AND r.status = 'DRIVE_VERIFIED' AND r.cleanup_allowed
+      AND r.drive_verified_at IS NOT NULL AND r.checksum_sha256 IS NOT NULL
+      AND o.symbol = $1 AND o.minute_bucket BETWEEN ${from} AND ${to}
+      AND NOT EXISTS (
+        SELECT 1 FROM option_snapshot_1m current_rows
+        WHERE current_rows.symbol = $1
+          AND current_rows.minute_bucket >= (${date}::timestamp AT TIME ZONE 'Asia/Kolkata')
+          AND current_rows.minute_bucket < ((${date} + 1)::timestamp AT TIME ZONE 'Asia/Kolkata')
+      )
+  )`;
+}
+
 /** One truth-marker read per request, frozen for all three normalized tables.
  * The injectable reader is used by tests, never accepted from an HTTP caller.
  * No result cache, source-time substitution, schema change or write authority.
@@ -412,7 +439,7 @@ export async function runH1ReplayRead(request: H1ReplayRequest, read: typeof row
         JOIN markers h ON h.symbol = c.symbol AND h.minute_bucket = c.minute_bucket
         WHERE c.symbol = $1 AND c.minute_bucket >= $3::timestamptz AND c.minute_bucket <= $4::timestamptz
         ORDER BY c.minute_bucket ASC, c.expiry ASC`, tableParams),
-      normalized("options", `${cte}
+      normalized("options", `${cte}, ${replayOptionSourceSql("$6::date", "$3::timestamptz", "$4::timestamptz")}
         SELECT
           o.symbol, o.minute_bucket, h.truth_verdict, o.created_at, h.created_at AS truth_marker_created_at,
           o.snapshot_id, o.expiry, o.expiry_bucket, o.dte,
@@ -423,11 +450,11 @@ export async function runH1ReplayRead(request: H1ReplayRequest, read: typeof row
           o.day_high, o.day_low, o.pdh, o.pdl,
           o.quote_timestamp, o.quote_age_seconds,
           o.liquidity_status, o.validation_status, o.calculation_version
-        FROM option_snapshot_1m o
+        FROM option_source o
         JOIN markers h ON h.symbol = o.symbol AND h.minute_bucket = o.minute_bucket
         WHERE o.symbol = $1 AND o.minute_bucket >= $3::timestamptz AND o.minute_bucket <= $4::timestamptz
           AND ($5::text = 'FULL' OR o.atm_offset BETWEEN -7 AND 7)
-        ORDER BY o.minute_bucket ASC, o.expiry ASC, o.strike ASC, o.option_type ASC`, [...tableParams, request.scope]),
+        ORDER BY o.minute_bucket ASC, o.expiry ASC, o.strike ASC, o.option_type ASC`, [...tableParams, request.scope, request.tradeDate]),
       timedRows<Record<string, unknown>>("canonical", canonicalReplayReadSql(canonicalPcrOnly,false,!canonicalPcrOnly), params),
     ]);
 
@@ -438,6 +465,9 @@ export async function runH1ReplayRead(request: H1ReplayRequest, read: typeof row
     // A complete marker grid needs no additional full-table presence audit.
     const rawGapRows = continuity.missingBuckets.length
       ? await timedRows<RawGapRow>("raw_gaps", `
+        WITH ${replayOptionSourceSql("$2::date",
+          "(($2::date + $3::time) AT TIME ZONE 'Asia/Kolkata')",
+          "(($2::date + $4::time) AT TIME ZONE 'Asia/Kolkata')")}
         SELECT 'market'::text AS source, minute_bucket, COUNT(*)::bigint AS row_count
         FROM market_snapshot_1m
         WHERE symbol = $1
@@ -446,7 +476,7 @@ export async function runH1ReplayRead(request: H1ReplayRequest, read: typeof row
         GROUP BY minute_bucket
         UNION ALL
         SELECT 'option'::text AS source, minute_bucket, COUNT(*)::bigint AS row_count
-        FROM option_snapshot_1m
+        FROM option_source
         WHERE symbol = $1
           AND minute_bucket >= (($2::date + $3::time) AT TIME ZONE 'Asia/Kolkata')
           AND minute_bucket <= (($2::date + $4::time) AT TIME ZONE 'Asia/Kolkata')

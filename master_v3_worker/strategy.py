@@ -32,10 +32,20 @@ def fmt_ist(ep: float) -> str:
     return datetime.fromtimestamp(ep, IST).strftime("%H:%M:%S")
 
 
-class Causal5mEngine:
-    """Builds causal 5-minute bars from live KiteTicker ticks (zero historical API add-on needed)."""
+CAUSAL_SYMBOLS = tuple(sorted(set(NIFTY_HW_WEIGHTS) | set(SENSEX_HW_WEIGHTS) | set(SECTOR_INDICES)))
 
-    def __init__(self, pdc_map: dict[str, float]):
+
+class Causal5mEngine:
+    """Track one IST session of closed Kite bars and their causal signals."""
+
+    def __init__(self, pdc_map: dict[str, float], trade_date=None, on_close=None):
+        self.trade_date = trade_date or datetime.now(IST).date().isoformat()
+        day = datetime.fromisoformat(self.trade_date).replace(tzinfo=IST)
+        self.session_open = int(day.replace(hour=9, minute=15).timestamp())
+        self.session_end = int(day.replace(hour=15, minute=30).timestamp())
+        self.bars = {sym: {} for sym in CAUSAL_SYMBOLS}
+        self.partial_buckets = set()
+        self.on_close = on_close
         self.pdc = dict(pdc_map)
         self.cur_bucket: int | None = None
         self.cur_bars: dict[str, dict[str, float]] = {}
@@ -49,10 +59,71 @@ class Causal5mEngine:
             "last_bar_close_ep": 0.0,
         }
 
+    def snapshot(self):
+        # Closed bar records are immutable. Copy their containers before handing
+        # them to the database writer on a separate thread.
+        return {
+            "trade_date": self.trade_date, "pdc": dict(self.pdc),
+            "bars": {s: dict(rows) for s, rows in self.bars.items()},
+            "closed_closes": {s: list(v) for s, v in self.closed_closes.items()},
+            "day_high": dict(self.day_high), "day_low": dict(self.day_low),
+            "latest_signals": dict(self.latest_signals),
+        }
+
+    def restore(self, state):
+        if not state or state["trade_date"] != self.trade_date:
+            return
+        self.pdc.update(state["pdc"])
+        self.bars = {s: {int(t): b for t, b in state["bars"][s].items()} for s in CAUSAL_SYMBOLS}
+        self.closed_closes = collections.defaultdict(list, state["closed_closes"])
+        self.day_high = dict(state["day_high"])
+        self.day_low = dict(state["day_low"])
+        self.latest_signals = dict(state["latest_signals"])
+
+    def flush(self, epoch):
+        if self.cur_bucket is not None and self.cur_bucket + 300 <= epoch:
+            self._finalize_bucket(self.cur_bucket + 300)
+            self.cur_bucket = None
+
+    def mark_interruption(self, epoch):
+        # A disconnect can also truncate the previous bucket before the timer flushes it.
+        if self.cur_bucket is not None:
+            self.partial_buckets.add(self.cur_bucket)
+        if self.session_open <= epoch < self.session_end:
+            self.partial_buckets.add(int(epoch // 300) * 300)
+
+    def gaps(self, epoch):
+        end = min(int(epoch // 300) * 300, self.session_end)
+        return {s: [t for t in range(self.session_open + 300, end + 1, 300)
+                    if t not in rows or rows[t]["source"] == "KiteTicker-partial"]
+                for s, rows in self.bars.items()}
+
+    def merge_history(self, recovered):
+        changed = False
+        for sym, rows in recovered.items():
+            for end, bar in rows.items():
+                old = self.bars[sym].get(end)
+                if old is None or old["source"] == "KiteTicker-partial":
+                    self.bars[sym][end] = bar
+                    changed = True
+        if changed:
+            self.rebuild()
+            if self.on_close:
+                self.on_close(self.snapshot())
+
+    def rebuild(self):
+        self.closed_closes.clear()
+        self.day_high.clear()
+        self.day_low.clear()
+        for end in sorted(set().union(*(r.keys() for r in self.bars.values()))):
+            self._apply_closed(end, {s: r[end] for s, r in self.bars.items() if end in r})
+
     def on_tick(self, sym: str, ltp: float, ts_epoch: float) -> bool:
-        if ltp <= 0 or sym not in self.pdc:
+        if ltp <= 0 or sym not in self.bars or not self.session_open <= ts_epoch < self.session_end:
             return False
         bucket = int(ts_epoch // 300) * 300
+        if bucket < (self.cur_bucket or 0) or bucket < self.latest_signals["last_bar_close_ep"]:
+            return False
         flushed = False
         if self.cur_bucket is not None and bucket > self.cur_bucket:
             self._finalize_bucket(self.cur_bucket + 300)
@@ -68,11 +139,19 @@ class Causal5mEngine:
         return flushed
 
     def _finalize_bucket(self, bar_close_ep: float) -> None:
-        for sym, b in self.cur_bars.items():
+        source = "KiteTicker-partial" if self.cur_bucket in self.partial_buckets else "KiteTicker"
+        for sym, bar in self.cur_bars.items():
+            self.bars[sym][int(bar_close_ep)] = dict(bar, source=source)
+        self._apply_closed(bar_close_ep, self.cur_bars)
+        self.cur_bars.clear()
+        if self.on_close:
+            self.on_close(self.snapshot())
+
+    def _apply_closed(self, bar_close_ep, bars):
+        for sym, b in bars.items():
             self.closed_closes[sym].append(b["close"])
             self.day_high[sym] = max(self.day_high.get(sym, b["high"]), b["high"])
             self.day_low[sym] = min(self.day_low.get(sym, b["low"]), b["low"])
-        self.cur_bars.clear()
 
         sec_up = sec_n = 0
         for s in SECTOR_INDICES:

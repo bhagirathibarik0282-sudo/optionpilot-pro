@@ -238,14 +238,8 @@ class Trinity:
                        ORDER BY backend_timestamp DESC LIMIT 1""", (symbol, bar, ts, ts, ts))
         market = cur.fetchone()
         if not market:
-            # PANIC/MWR require the recorder snapshot; Master can still maintain
-            # its independent spot history and diagnose its live-input signal.
-            # No new position may bypass the existing recorder freshness gate.
-            for engine in (PANIC, MWR):
-                events.append(("REJECT", dict(f, engine=engine, decision="MISSING_MARKET_MINUTE")))
-            f["freshness"] = False
-            self.evaluate_master(state, events, quotes, causal, f, now, spots,
-                                 recorder_blocked=True)
+            self.reject_recorder(state, events, quotes, causal, f, now, spots,
+                                 "MISSING_MARKET_MINUTE")
             return
         spot, vwap, fresh, exchange, recorded, fetch_started, snapshot_id = market
         observed = (exchange or recorded).timestamp()
@@ -253,6 +247,20 @@ class Trinity:
         f.update(spot=spot, vwap=vwap, snapshot_id=snapshot_id, market_quote_t=observed,
                  market_quote_time_source="EXCHANGE" if exchange is not None else "RECORDER_WRITE",
                  freshness=fresh in (True, "TRUE") and 0 <= ts-freshness_bound <= 30)
+        # Never let invalid recorder observations contaminate rolling features.
+        # Preserve the shared entry gate and independent Master diagnostics.
+        if not f["freshness"]:
+            self.reject_recorder(state, events, quotes, causal, f, now, spots,
+                                 "MARKET_STALE")
+            return
+        if not finite(spot) or spot <= 0 or not finite(vwap) or vwap <= 0:
+            self.reject_recorder(state, events, quotes, causal, f, now, spots,
+                                 "MARKET_INVALID_PRICE")
+            return
+        if not snapshot_id:
+            self.reject_recorder(state, events, quotes, causal, f, now, spots,
+                                 "MARKET_SNAPSHOT_ID_MISSING")
+            return
         cur.execute("""SELECT expiry,strike,option_type,bid,ask,oi,iv FROM option_snapshot_1m
                        WHERE symbol=%s AND minute_bucket=to_timestamp(%s) AND snapshot_id=%s
                        AND expiry IN (%s,%s) AND abs(quote_age_seconds)<=30
@@ -276,12 +284,19 @@ class Trinity:
                 events.append(("REJECT", dict(f, engine=engine, decision="NO_COMMON_ATM")))
         self.evaluate_master(state, events, quotes, causal, f, now, spots)
 
+    def reject_recorder(self, state, events, quotes, causal, f, now, spots, reason):
+        f = dict(f, freshness=False, admission_block=reason)
+        for engine in (PANIC, MWR):
+            events.append(("REJECT", dict(f, engine=engine, decision=reason)))
+        self.evaluate_master(state, events, quotes, causal, f, now, spots,
+                             recorder_blocked=True)
+
     def evaluate_master(self, state, events, quotes, causal, f, now, spots,
                         recorder_blocked=False):
         f = dict(f)
         symbol, expiry, ts = f["symbol"], f["expiry"], f["feature_minute"]
         if recorder_blocked:
-            f["admission_block"] = "MISSING_MARKET_MINUTE"
+            f.setdefault("admission_block", "MISSING_MARKET_MINUTE")
         f.update(causal)
         # Master V3 uses the nearest valid contract, its OI wall, and the running
         # mean of sampled spots from the existing worker. Recorder VWAP is retained

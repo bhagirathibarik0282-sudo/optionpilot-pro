@@ -5,10 +5,9 @@ from datetime import date, timedelta, timezone
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
-# MANDATORY SAFETY DEFAULT: Always boots in PAPER mode unless explicitly set in Railway Variables.
 EXECUTION_MODE = os.environ.get("EXECUTION_MODE", "PAPER").strip().upper()
-if EXECUTION_MODE not in ("PAPER", "LIVE"):
-    EXECUTION_MODE = "PAPER"
+if EXECUTION_MODE != "PAPER":
+    raise RuntimeError("This worker supports EXECUTION_MODE=PAPER only")
 
 # Approved Architecture Flags (2026-12-04)
 CROSS_INDEX_CORE_LOCK = True          # 1A: Max 1 open Core trade across SENSEX CE + NIFTY PE

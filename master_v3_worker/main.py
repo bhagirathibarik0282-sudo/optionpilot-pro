@@ -16,7 +16,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from kiteconnect import KiteConnect, KiteTicker
 
 from config import (
-    DATABASE_URL, BFO_LIMIT_BUFFER_PCT, EOD_SUMMARY_HM, EXECUTION_MODE, IST, KITE_API_KEY,
+    DATABASE_URL, EOD_SUMMARY_HM, EXECUTION_MODE, IST, KITE_API_KEY,
     KITE_API_SECRET, KITE_ACCESS_TOKEN, MAX_DAILY_LOSS_INR, MORNING_LOGIN_REMINDER_HM,
     NIFTY_DTE_RANGE, NIFTY_HW_WEIGHTS, NIFTY_LOT_SIZE_OVERRIDE, PUBLIC_BASE_URL,
     SECTOR_INDICES, SENSEX_DTE_RANGE, SENSEX_HW_WEIGHTS, SENSEX_LOT_SIZE_OVERRIDE,
@@ -26,6 +26,8 @@ from db import (
     get_trades_by_date, init_db, load_json_state, load_kv, save_json_state,
     save_kv, save_trade, load_causal_state, save_causal_snapshot,
 )
+from trinity import contracts
+from trinity_runtime import Trinity
 from strategy import CAUSAL_SYMBOLS, Causal5mEngine, CleanMasterV3Engine
 
 app = FastAPI(title="OptionPilot Clean Master V3 Worker (v2 FINAL)", telemetry={"logs": False})
@@ -121,6 +123,7 @@ def dashboard_session():
 
 class WorkerRuntime:
     def __init__(self) -> None:
+        self.trinity = Trinity() if os.getenv("TRINITY_AUDIT") == "1" else None
         self.today = datetime.now(IST).strftime("%Y-%m-%d")
         self.engine = CleanMasterV3Engine(self.today)
         self.kite: KiteConnect | None = None
@@ -313,6 +316,24 @@ class WorkerRuntime:
                 break
 
         def subscribe_options(insts, sym, exch, dte_rng, spot_ref, step, band, env_override):
+            if self.trinity:
+                expiries = contracts(insts, sym, today_d)
+                if not expiries or spot_ref <= 0:
+                    return
+                center = round(spot_ref / step) * step
+                with self.trinity.lock:
+                    self.trinity.catalog[sym] = (expiries[0], expiries[1] if len(expiries)>1 else None, today_d)
+                    for r in insts:
+                        if (r.get("name") != sym or r.get("expiry") not in expiries
+                                or r.get("instrument_type") not in ("CE", "PE")
+                                or abs(r["strike"] - center) > band):
+                            continue
+                        strike, side, expiry = r["strike"], r["instrument_type"], r["expiry"].isoformat()
+                        tok = int(r["instrument_token"])
+                        tokens.append(tok)
+                        token_to_meta[tok] = dict(kind="OPT", symbol=sym, strike=strike, side=side, expiry=expiry)
+                        self.trinity.lots[(sym, expiry, strike, side)] = int(r.get("lot_size") or 0)
+                return
             cands = {}
             for r in insts:
                 if r.get("name") == sym and r.get("instrument_type") in ("CE", "PE") and r.get("expiry"):
@@ -338,6 +359,8 @@ class WorkerRuntime:
                         token_to_meta[tok] = {"kind": "OPT", "symbol": sym, "strike": st, "side": r["instrument_type"]}
                         self.tradingsymbol_map[(sym, st, r["instrument_type"])] = (exch, r["tradingsymbol"])
 
+        if self.trinity:
+            self.trinity.reset()
         subscribe_options(nfo_inst, "NIFTY", "NFO", NIFTY_DTE_RANGE, pdc_map.get("NIFTY 50", 0), 50, 600, NIFTY_LOT_SIZE_OVERRIDE)
         subscribe_options(bfo_inst, "SENSEX", "BFO", SENSEX_DTE_RANGE, pdc_map.get("SENSEX", 0), 100, 1500, SENSEX_LOT_SIZE_OVERRIDE)
 
@@ -383,7 +406,13 @@ class WorkerRuntime:
                         self.causal.on_tick(meta["symbol"], ltp, now_ep)
                 elif meta["kind"] == "SPOT" and ltp > 0:
                     self.latest_spot[meta["symbol"]] = ltp
+                    if self.trinity:
+                        with self.trinity.lock:
+                            self.trinity.spots[meta["symbol"]] = (ltp, now_ep)
                 elif meta["kind"] == "OPT":
+                    if self.trinity:
+                        self.trinity.quote(meta, tk, now_ep)
+                        continue
                     depth = tk.get("depth") or {}
                     buys, sells = depth.get("buy") or [], depth.get("sell") or []
                     bid = float(buys[0]["price"]) if buys else 0.0
@@ -409,24 +438,10 @@ class WorkerRuntime:
         self.kws.connect(threaded=True)
         return f"Connected ({len(tokens)} tokens, mode={EXECUTION_MODE})."
 
-    def _place_live_order(self, sym: str, strike: float, side: str, txn: str, qty: int, ref_price: float) -> str:
-        if EXECUTION_MODE != "LIVE" or self.kite is None:
-            return ""
-        exch, tsym = self.tradingsymbol_map[(sym, strike, side)]
-        if exch == "BFO":
-            limit_px = round(ref_price * (1 + BFO_LIMIT_BUFFER_PCT if txn == "BUY" else 1 - BFO_LIMIT_BUFFER_PCT), 1)
-            return str(self.kite.place_order(
-                variety=self.kite.VARIETY_REGULAR, exchange=exch, tradingsymbol=tsym,
-                transaction_type=txn, quantity=qty, product=self.kite.PRODUCT_MIS,
-                order_type=self.kite.ORDER_TYPE_LIMIT, price=limit_px,
-            ))
-        return str(self.kite.place_order(
-            variety=self.kite.VARIETY_REGULAR, exchange=exch, tradingsymbol=tsym,
-            transaction_type=txn, quantity=qty, product=self.kite.PRODUCT_MIS,
-            order_type=self.kite.ORDER_TYPE_MARKET,
-        ))
-
     def send_eod_telegram(self, day: str) -> None:
+        if self.trinity:
+            tg_send(f"TRINITY PAPER {day}: {self.trinity.status} {PUBLIC_BASE_URL}/eod/trinity/csv?d={day}")
+            return
         rows = get_trades_by_date(day)
         core = [r for r in rows if r["execution_mode"] != "SHADOW"]
         shad = [r for r in rows if r["execution_mode"] == "SHADOW"]
@@ -465,7 +480,7 @@ class WorkerRuntime:
                 self.eod_sent_date = day_str
                 self.send_eod_telegram(day_str)
 
-            if not self.connected or self.causal is None:
+            if self.trinity or not self.connected or self.causal is None:
                 continue
             cur_min = now.hour * 60 + now.minute
             if cur_min == last_min or now.second < 2:
@@ -487,14 +502,9 @@ class WorkerRuntime:
                     changed = True
                     if a["action"] == "ENTRY":
                         p = a["pos"]
-                        oid = self._place_live_order(p["symbol"], p["strike"], p["side"], "BUY", int(p["qty"]), p["entry_ask"]) if a["scope"] == "CORE" else ""
-                        if oid and self.engine.core_pos:
-                            self.engine.core_pos["order_ids"] = oid
                         tg_send(f"🟢 <b>[{a['mode']}] ENTRY {p['leg']}</b>\n{p['symbol']} {int(p['strike'])}{p['side']} (qty {p['qty']}) @ {p['entry_ask']:.2f} ({p['signal']})")
                     elif a["action"] == "EXIT":
                         tr = a["trade"]
-                        if a["scope"] == "CORE":
-                            self._place_live_order(tr["symbol"], tr["strike"], tr["side"], "SELL", int(tr["lot_size"]), tr["exit_bid"])
                         save_trade(tr)
                         icon = "✅" if tr["pnl_real_1l"] > 0 else "🔴"
                         tg_send(
@@ -554,6 +564,19 @@ def telegram_poll_loop() -> None:
                 if txt.startswith("/status"):
                     logger.info("Telegram /status received: chat_match=%s", chat_matches)
                 if not chat_matches:
+                    continue
+                if rt.trinity and txt.split(" ", 1)[0] in ("/status", "/pause", "/resume", "/kill"):
+                    command = txt.split(" ", 1)[0]
+                    if not rt.trinity.ledger:
+                        tg_send("TRINITY ledger unavailable.")
+                        continue
+                    with rt.trinity.ledger.transaction() as (_, portfolio, _events):
+                        if command != "/status":
+                            portfolio["manual"] = command != "/resume"
+                        status = (f"TRINITY PAPER | Open {len(portfolio['positions'])} | "
+                                  f"Day realized {portfolio['daily']:.2f} | Daily halt {portfolio['day_stop']} | "
+                                  f"Weekly halt {portfolio['week_stop']} | Manual pause {portfolio['manual']}")
+                    tg_send(status)
                     continue
                 if txt.startswith("/status"):
                     sent = tg_send(
@@ -629,6 +652,8 @@ def on_startup() -> None:
             f"ℹ️ Clean Master V3 v2 ({EXECUTION_MODE}) booted{' (state restored)' if restored else ''}.\n"
             f"Tap to connect Kite: {kite_login_url()}"
         )
+    if rt.trinity:
+        threading.Thread(target=rt.trinity.run, args=(rt,), daemon=True).start()
     threading.Thread(target=rt.minute_loop, daemon=True).start()
     threading.Thread(target=telegram_poll_loop, daemon=True).start()
 
@@ -642,7 +667,7 @@ def flush_causal_writes() -> None:
 @app.get("/health")
 def health() -> dict[str, Any]:
     return {"ok": True, "version": "v2_FINAL", "mode": EXECUTION_MODE, "connected": rt.connected, "last_tick_ist": rt.last_tick_ist,
-            "session_status": rt.session_status}
+            "session_status": rt.session_status, "trinity": rt.trinity.status if rt.trinity else "OFF"}
 
 
 @app.get("/login")
@@ -667,6 +692,13 @@ def kite_callback(request_token: str = Query(...), status: str = Query("success"
     except Exception as e:
         tg_send(f"❌ Callback login error: {e}")
         return f"<h3>❌ Login failed: {e}</h3>"
+
+
+@app.get("/eod/trinity/{fmt}")
+def trinity_export(fmt: str, d: date | None = None):
+    if not rt.trinity or fmt not in ("csv", "json"):
+        raise HTTPException(status_code=404)
+    return rt.trinity.download(d or datetime.now(IST).date(), fmt)
 
 
 @app.get("/eod/causal5m")

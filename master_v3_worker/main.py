@@ -381,6 +381,9 @@ class WorkerRuntime:
         def on_connect(ws, _resp):
             if ws is not self.kws:
                 return
+            if self.trinity:
+                self.connected = False
+                self.trinity.interrupt_feed()
             with self.causal_lock:
                 self.causal.mark_interruption(time.time())
             ws.subscribe(tokens)
@@ -430,9 +433,11 @@ class WorkerRuntime:
         def on_close(_ws, _code, _reason):
             if _ws is not self.kws:
                 return
+            self.connected = False
+            if self.trinity:
+                self.trinity.interrupt_feed()
             with self.causal_lock:
                 self.causal.mark_interruption(time.time())
-            self.connected = False
 
         self.kws.on_connect = on_connect
         self.kws.on_ticks = on_ticks

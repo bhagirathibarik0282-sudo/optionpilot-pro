@@ -61,20 +61,20 @@ dbSource = replaceRequired(
 );
 dbSource = replaceRequired(
   dbSource,
-  `        quote_timestamp, quote_age_seconds, liquidity_status, validation_status, calculation_version\n      )`,
-  `        quote_timestamp, quote_age_seconds, liquidity_status, validation_status, calculation_version, bid_qty, ask_qty\n      )`,
+  `        quote_timestamp, quote_age_seconds, liquidity_status, validation_status, calculation_version, recorded_at\n      )`,
+  `        quote_timestamp, quote_age_seconds, liquidity_status, validation_status, calculation_version, recorded_at, bid_qty, ask_qty\n      )`,
   "DB option insert depth columns",
 );
 dbSource = replaceRequired(
   dbSource,
-  `        $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34\n      FROM derived`,
-  `        $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36\n      FROM derived`,
+  `        $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,clock_timestamp()\n      FROM derived`,
+  `        $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,clock_timestamp(),$35,$36\n      FROM derived`,
   "DB option insert depth parameters",
 );
 dbSource = replaceRequired(
   dbSource,
-  `        calculation_version=EXCLUDED.calculation_version\n`,
-  `        calculation_version=EXCLUDED.calculation_version,\n        bid_qty=EXCLUDED.bid_qty, ask_qty=EXCLUDED.ask_qty\n`,
+  `        calculation_version=EXCLUDED.calculation_version,\n        recorded_at=clock_timestamp()\n`,
+  `        calculation_version=EXCLUDED.calculation_version,\n        recorded_at=clock_timestamp(),\n        bid_qty=EXCLUDED.bid_qty, ask_qty=EXCLUDED.ask_qty\n`,
   "DB option conflict depth update",
 );
 dbSource = replaceRequired(

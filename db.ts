@@ -212,8 +212,10 @@ export async function dbInit(): Promise<void> {
         validation_status TEXT,
         calculation_version TEXT,
         created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        recorded_at TIMESTAMPTZ,
         UNIQUE(symbol, minute_bucket, expiry, strike, option_type)
       );
+      ALTER TABLE option_snapshot_1m ADD COLUMN IF NOT EXISTS recorded_at TIMESTAMPTZ;
       ALTER TABLE option_snapshot_1m
         ADD COLUMN IF NOT EXISTS derived_oi_change BIGINT,
         ADD COLUMN IF NOT EXISTS derived_oi_change_source TEXT,
@@ -441,12 +443,12 @@ export async function dbUpsertOptionSnapshot1m(row: OptionSnapshot1mRow): Promis
         is_candidate, is_wall, ltp, bid, ask, spread, volume, oi, oi_change,
         derived_oi_change, derived_oi_change_source, derived_oi_change_gap_seconds,
         iv, delta, gamma, vega, theta, intrinsic, extrinsic, day_high, day_low, pdh, pdl,
-        quote_timestamp, quote_age_seconds, liquidity_status, validation_status, calculation_version
+        quote_timestamp, quote_age_seconds, liquidity_status, validation_status, calculation_version, recorded_at
       )
       SELECT
         $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
         derived.oi_delta,derived.oi_delta_source,derived.oi_delta_gap_seconds,
-        $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34
+        $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,clock_timestamp()
       FROM derived
       ON CONFLICT (symbol, minute_bucket, expiry, strike, option_type) DO UPDATE SET
         snapshot_id=EXCLUDED.snapshot_id, expiry_bucket=EXCLUDED.expiry_bucket, dte=EXCLUDED.dte,
@@ -461,7 +463,8 @@ export async function dbUpsertOptionSnapshot1m(row: OptionSnapshot1mRow): Promis
         day_high=EXCLUDED.day_high, day_low=EXCLUDED.day_low, pdh=EXCLUDED.pdh, pdl=EXCLUDED.pdl,
         quote_timestamp=EXCLUDED.quote_timestamp, quote_age_seconds=EXCLUDED.quote_age_seconds,
         liquidity_status=EXCLUDED.liquidity_status, validation_status=EXCLUDED.validation_status,
-        calculation_version=EXCLUDED.calculation_version
+        calculation_version=EXCLUDED.calculation_version,
+        recorded_at=clock_timestamp()
       WHERE option_snapshot_1m.calculation_version IS DISTINCT FROM 'H1_RUNTIME_BRIDGE_V1'
          OR EXCLUDED.calculation_version IS DISTINCT FROM 'STORAGE_V3_PHASE1'
     `, [
@@ -506,11 +509,11 @@ export async function dbUpsertOptionSnapshot1mObservationalFill(row: OptionSnaps
         is_candidate, is_wall, ltp, bid, ask, spread, volume, oi, oi_change,
         derived_oi_change, derived_oi_change_source, derived_oi_change_gap_seconds,
         iv, delta, gamma, vega, theta, intrinsic, extrinsic, day_high, day_low, pdh, pdl,
-        quote_timestamp, quote_age_seconds, liquidity_status, validation_status, calculation_version
+        quote_timestamp, quote_age_seconds, liquidity_status, validation_status, calculation_version, recorded_at
       ) SELECT
         $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
         derived.oi_delta,derived.oi_delta_source,derived.oi_delta_gap_seconds,
-        $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34
+        $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,clock_timestamp()
       FROM derived
       ON CONFLICT (symbol, minute_bucket, expiry, strike, option_type) DO UPDATE SET
         snapshot_id=COALESCE(option_snapshot_1m.snapshot_id, EXCLUDED.snapshot_id),
@@ -537,7 +540,8 @@ export async function dbUpsertOptionSnapshot1mObservationalFill(row: OptionSnaps
         validation_status=COALESCE(option_snapshot_1m.validation_status, EXCLUDED.validation_status),
         calculation_version=CASE
           WHEN option_snapshot_1m.calculation_version IS NULL AND option_snapshot_1m.validation_status IS NULL THEN EXCLUDED.calculation_version
-          ELSE option_snapshot_1m.calculation_version END
+          ELSE option_snapshot_1m.calculation_version END,
+        recorded_at=clock_timestamp()
     `, [
       row.symbol,row.minuteBucket,row.snapshotId ?? null,row.expiry,row.expiryBucket ?? null,row.dte ?? null,row.strike,row.optionType,row.atmOffset ?? null,
       row.isCandidate ?? false,row.isWall ?? false,row.ltp ?? null,row.bid ?? null,row.ask ?? null,row.spread ?? null,row.volume ?? null,row.oi ?? null,row.oiChange ?? null,

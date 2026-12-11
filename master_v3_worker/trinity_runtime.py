@@ -6,7 +6,7 @@ import time
 from datetime import datetime
 from fastapi import Response
 from trinity import (COST, MASTER, MWR, PANIC, admit, hm, local,
-                     mark, quote_ok, signals, strike_for)
+                     mark, quote_ok, signals, strike_for, finite)
 from trinity_store import Ledger
 from trinity_features import observe
 from trinity import eligible
@@ -36,6 +36,14 @@ class Trinity:
             self.feed.clear()
             self.catalog.clear()
             self.lots.clear()
+
+    def interrupt_feed(self):
+        """Invalidate cached entry inputs at a websocket session boundary."""
+        with self.lock:
+            self.quotes.clear()
+            self.spots.clear()
+            self.feed.clear()
+            # Retain watched-position tick history and before-EOD evidence.
 
     def quote(self, meta, tick, now):
         symbol = meta["symbol"]
@@ -156,6 +164,7 @@ class Trinity:
             if not 916 <= hm(now) <= 1501 or state.get("evaluated") == minute:
                 self.committed_minute = minute
                 return
+            self.record_evaluation_gap(state, events, minute)
             if now - minute >= 30 or not rt.connected:
                 state["evaluated"] = minute
                 self.committed_minute = minute
@@ -176,6 +185,23 @@ class Trinity:
             self.committed_minute = minute
             self.fill_pending(state, events, quotes, feed, now, missing)
             self.track(state)
+
+    def record_evaluation_gap(self, state, events, minute):
+        """Account for missed evaluation minutes without inventing past trades."""
+        session_start = local(minute).replace(hour=9, minute=16, second=0,
+                                               microsecond=0).timestamp()
+        previous = state.get("evaluated")
+        first = session_start
+        if finite(previous) and session_start <= previous < minute:
+            first = previous + 60
+        if first < minute:
+            events.append(("MISSED_MINUTE_RANGE", dict(
+                date_ist=state["day"], decision="EVALUATION_GAP",
+                first_missing_ist=local(first).isoformat(),
+                last_missing_ist=local(minute-60).isoformat(),
+                missing_minutes=int((minute-first)//60),
+                affected_symbols=list(COST), affected_engines=[PANIC, MWR, MASTER],
+                signal_ist=local(minute).isoformat())))
 
     def track(self, state):
         self.has_open = bool(state["positions"] or state.get("pending"))
@@ -238,7 +264,8 @@ class Trinity:
                        ORDER BY backend_timestamp DESC LIMIT 1""", (symbol, bar, ts, ts, ts))
         market = cur.fetchone()
         if not market:
-            events.append(("REJECT", dict(f, decision="MISSING_MARKET_MINUTE")))
+            self.reject_recorder(state, events, quotes, causal, f, now, spots,
+                                 "MISSING_MARKET_MINUTE")
             return
         spot, vwap, fresh, exchange, recorded, fetch_started, snapshot_id = market
         observed = (exchange or recorded).timestamp()
@@ -246,6 +273,20 @@ class Trinity:
         f.update(spot=spot, vwap=vwap, snapshot_id=snapshot_id, market_quote_t=observed,
                  market_quote_time_source="EXCHANGE" if exchange is not None else "RECORDER_WRITE",
                  freshness=fresh in (True, "TRUE") and 0 <= ts-freshness_bound <= 30)
+        # Never let invalid recorder observations contaminate rolling features.
+        # Preserve the shared entry gate and independent Master diagnostics.
+        if not f["freshness"]:
+            self.reject_recorder(state, events, quotes, causal, f, now, spots,
+                                 "MARKET_STALE")
+            return
+        if not finite(spot) or spot <= 0 or not finite(vwap) or vwap <= 0:
+            self.reject_recorder(state, events, quotes, causal, f, now, spots,
+                                 "MARKET_INVALID_PRICE")
+            return
+        if not snapshot_id:
+            self.reject_recorder(state, events, quotes, causal, f, now, spots,
+                                 "MARKET_SNAPSHOT_ID_MISSING")
+            return
         cur.execute("""SELECT expiry,strike,option_type,bid,ask,oi,iv FROM option_snapshot_1m
                        WHERE symbol=%s AND minute_bucket=to_timestamp(%s) AND snapshot_id=%s
                        AND expiry IN (%s,%s) AND abs(quote_age_seconds)<=30
@@ -258,6 +299,11 @@ class Trinity:
             book = cw if exp == current else nw
             book[k,side.strip()] = dict(bid=bid, ask=ask, oi=oi, iv=iv)
         memory = state.setdefault("features", {}).setdefault(symbol+"/"+expiry, {})
+        if cw and nw:
+            recovered = self.recover_history(cur, memory, symbol, bar, current, following)
+            if recovered:
+                events.append(("FEATURE_RECOVERY", dict(f, decision="HISTORY_RECOVERED",
+                              recovered_minutes=recovered)))
         features = observe(memory, symbol, bar, spot, cw, nw)
         decision_t = time.time()
         f.update(signal_t=decision_t, signal_ist=local(decision_t).isoformat())
@@ -265,14 +311,96 @@ class Trinity:
             f.update(features)
             self.decide(state, events, f, (PANIC, MWR))
         else:
-            events.append(("REJECT", dict(f, decision="NO_COMMON_ATM")))
+            for engine in (PANIC, MWR):
+                events.append(("REJECT", dict(f, engine=engine, decision="NO_COMMON_ATM")))
+        self.evaluate_master(state, events, quotes, causal, f, now, spots)
+
+    def recover_history(self, cur, memory, symbol, bar, current, following):
+        """Bounded same-session recovery; only proven versions, never historical fills."""
+        from copy import deepcopy
+        session = local(bar).replace(hour=9, minute=15, second=0, microsecond=0).timestamp()
+        history = memory.get("history", [])
+        first = max(session, bar - 300, history[-1]["t"] + 60 if history else session)
+        if first >= bar or following is None or not 8 <= (following-local(bar).date()).days <= 15:
+            return 0
+        # Both snapshots need a version-write timestamp within their original minute.
+        # A legacy row without proof is deliberately not recovered.
+        cur.execute("""SELECT EXTRACT(EPOCH FROM m.minute_bucket), m.spot_ltp,
+                              o.expiry,o.strike,o.option_type,o.bid,o.ask,o.oi,o.iv
+                       FROM market_snapshot_1m m
+                       JOIN option_snapshot_1m o ON o.symbol=m.symbol
+                         AND o.minute_bucket=m.minute_bucket AND o.snapshot_id=m.snapshot_id
+                       WHERE m.symbol=%s AND m.minute_bucket>=to_timestamp(%s)
+                         AND m.minute_bucket<to_timestamp(%s)
+                         AND m.freshness_status='TRUE' AND m.snapshot_id IS NOT NULL
+                         AND m.snapshot_id<>''
+                         AND (to_jsonb(m)->>'recorded_at')::timestamptz
+                             BETWEEN m.backend_timestamp AND m.minute_bucket+interval '1 minute'
+                         AND COALESCE(m.exchange_timestamp,m.backend_timestamp)
+                             BETWEEN m.minute_bucket+interval '30 seconds'
+                                 AND m.minute_bucket+interval '1 minute'
+                         AND o.expiry IN (%s,%s)
+                         AND NOT EXISTS (
+                           SELECT 1 FROM option_snapshot_1m x
+                           WHERE x.symbol=m.symbol AND x.minute_bucket=m.minute_bucket
+                             AND x.snapshot_id=m.snapshot_id AND x.expiry IN (%s,%s)
+                             AND ((to_jsonb(x)->>'recorded_at')::timestamptz IS NULL
+                                  OR x.quote_timestamp IS NULL OR x.quote_age_seconds IS NULL
+                                  OR abs(x.quote_age_seconds)>30
+                                  OR x.quote_timestamp NOT BETWEEN
+                                      m.minute_bucket+interval '30 seconds'
+                                      AND m.minute_bucket+interval '1 minute'
+                                  OR (to_jsonb(x)->>'recorded_at')::timestamptz NOT BETWEEN
+                                      x.quote_timestamp AND m.minute_bucket+interval '1 minute')
+                         )
+                       ORDER BY m.minute_bucket,o.strike,o.option_type""",
+                    (symbol, first, bar, current, following, current, following))
+        grouped = {}
+        for t, spot, exp, strike, side, bid, ask, oi, iv in cur.fetchall():
+            bucket = grouped.setdefault(int(t), (spot, {}, {}))
+            book = bucket[1] if exp == current else bucket[2]
+            book[strike, side.strip()] = dict(bid=bid, ask=ask, oi=oi, iv=iv)
+        expected = list(range(int(first), int(bar), 60))
+        if sorted(grouped) != expected:
+            return 0
+        # Apply only a complete contiguous recovery batch; leave the original
+        # persisted history unchanged if any required feature is unavailable.
+        candidate = deepcopy(memory)
+        for t in expected:
+            spot, cw, nw = grouped[t]
+            if not finite(spot) or spot <= 0 or not cw or not nw:
+                return 0
+            result = observe(candidate, symbol, t, spot, cw, nw)
+            if not result or not all(finite(result.get(k)) and result[k] > 0
+                                     for k in ("call_wall", "put_wall", "nw_call_wall", "nw_put_wall")):
+                return 0
+            if not finite(result.get("iv_skew")):
+                return 0
+        memory.clear()
+        memory.update(candidate)
+        return len(expected)
+
+    def reject_recorder(self, state, events, quotes, causal, f, now, spots, reason):
+        f = dict(f, freshness=False, admission_block=reason)
+        for engine in (PANIC, MWR):
+            events.append(("REJECT", dict(f, engine=engine, decision=reason)))
+        self.evaluate_master(state, events, quotes, causal, f, now, spots,
+                             recorder_blocked=True)
+
+    def evaluate_master(self, state, events, quotes, causal, f, now, spots,
+                        recorder_blocked=False):
+        f = dict(f)
+        symbol, expiry, ts = f["symbol"], f["expiry"], f["feature_minute"]
+        if recorder_blocked:
+            f.setdefault("admission_block", "MISSING_MARKET_MINUTE")
         f.update(causal)
         # Master V3 uses the nearest valid contract, its OI wall, and the running
         # mean of sampled spots from the existing worker. Recorder VWAP is retained
         # separately for the other two engines.
-        f["archive_vwap"] = f["vwap"]
+        f["archive_vwap"] = f.get("vwap")
         live_spot = spots.get(symbol)
-        if not live_spot or not 0 <= now - live_spot[1] <= 30:
+        if (not live_spot or not finite(live_spot[0]) or live_spot[0] <= 0
+                or not finite(live_spot[1]) or not 0 <= now - live_spot[1] <= 30):
             events.append(("REJECT", dict(f, engine=MASTER, decision="SPOT_STALE")))
             return
         spot = f["spot"] = live_spot[0]
@@ -295,6 +423,13 @@ class Trinity:
             return
         if causal.get("last_bar_close_ep", 0) > ts:
             events.append(("REJECT", dict(f, engine=MASTER, decision="FUTURE_CAUSAL_BAR")))
+            return
+        if recorder_blocked:
+            # Diagnostic only: retain the original entry safety gate. Never enqueue.
+            candidate = next((sig for sig in signals(f) if sig[0] == MASTER), None)
+            events.append(("REJECT", dict(f, engine=MASTER,
+                          decision="MASTER_RECORDER_GATE_BLOCK",
+                          would_signal=candidate is not None)))
             return
         self.decide(state, events, f, (MASTER,))
 

@@ -52,7 +52,7 @@ class LedgerTest(unittest.TestCase):
                 cur.execute("""CREATE TEMP TABLE market_snapshot_1m (
                     symbol text, minute_bucket timestamptz, exchange_timestamp timestamptz,
                     backend_timestamp timestamptz, spot_ltp float, vwap float,
-                    freshness_status text, snapshot_id text)""")
+                    freshness_status text, snapshot_id text, calculation_version text, recorded_at timestamptz)""")
                 cur.execute("""CREATE TEMP TABLE option_snapshot_1m (
                     symbol text,minute_bucket timestamptz,snapshot_id text,expiry date,strike int,
                     option_type text,bid float,ask float,oi int,iv float,
@@ -61,16 +61,28 @@ class LedgerTest(unittest.TestCase):
                     ts=end+60*i
                     cur.execute("""INSERT INTO market_snapshot_1m VALUES
                         ('NIFTY',to_timestamp(%s),to_timestamp(%s),to_timestamp(%s),
-                         23001,23000,'TRUE','snapshot')""",(ts-60,ts-5,ts-4))
+                         23001,23000,'TRUE','snapshot','H1_RUNTIME_BRIDGE_V1',to_timestamp(%s))""",
+                        (ts-60, ts-5 if i == 0 else None, ts-4, ts-2))
                     for exp,k,side in [(current,23000,'CE'),(current,23000,'PE'),
                                        (following,23000+50*i,'CE'),(following,23000,'PE')]:
                         cur.execute("""INSERT INTO option_snapshot_1m VALUES
                             ('NIFTY',to_timestamp(%s),'snapshot',%s,%s,%s,
                              99.9,100,50,13,0,to_timestamp(%s))""",(ts-60,exp,k,side,ts-5))
                     f=dict(date_ist=day.isoformat(),symbol='NIFTY',signal_t=ts)
+                    if i == 1:
+                        cur.execute("UPDATE market_snapshot_1m SET recorded_at=to_timestamp(%s) "
+                                    "WHERE minute_bucket=to_timestamp(%s)", (ts+1, ts-60))
+                        rejected = []
+                        runner.evaluate(cur,state,rejected,{}, {},item,f.copy(),ts+0.1,{})
+                        self.assertEqual(rejected[0][1]["decision"], "MISSING_MARKET_MINUTE")
+                        cur.execute("UPDATE market_snapshot_1m SET recorded_at=to_timestamp(%s) "
+                                    "WHERE minute_bucket=to_timestamp(%s)", (ts-2, ts-60))
                     with patch("trinity_runtime.time.time",return_value=ts+0.1):
                         runner.evaluate(cur,state,events,{}, {},item,f,ts+0.1,{})
         self.assertEqual(len(state['pending']),1)
+        feature, _ = state["pending"][0]
+        self.assertEqual(feature["market_quote_time_source"], "RECORDER_WRITE")
+        self.assertEqual(feature["market_quote_t"], ts-2)
         key=('NIFTY',current.isoformat(),23000,'CE')
         runner.fill_pending(state,events,{key:quote(ts+1)},{'NIFTY':(ts+1,ts-200)},ts+1,set())
         position=next(iter(state['positions'].values()))

@@ -221,17 +221,31 @@ class Trinity:
         if catalog_day != day or not eligible(symbol, f["dte"]):
             events.append(("DECISION", dict(f, decision="CONTRACT_INELIGIBLE")))
             return
-        cur.execute("""SELECT spot_ltp, vwap, freshness_status, exchange_timestamp, snapshot_id
-                       FROM market_snapshot_1m WHERE symbol=%s AND minute_bucket=to_timestamp(%s)
-                       AND exchange_timestamp <= to_timestamp(%s) AND backend_timestamp <= to_timestamp(%s)
-                       ORDER BY backend_timestamp DESC LIMIT 1""", (symbol, bar, ts, ts))
+        # Kite's computed index quotes can lack a last-trade time. For TRUE
+        # H1 rows, require proof that the recorder wrote this version before the
+        # cutoff. The fetch start time provides a conservative age bound.
+        # Read the nullable marker via JSON during recorder-first rollout.
+        cur.execute("""SELECT spot_ltp, vwap, freshness_status, exchange_timestamp,
+                              (to_jsonb(m)->>'recorded_at')::timestamptz, backend_timestamp, snapshot_id
+                       FROM market_snapshot_1m m WHERE symbol=%s AND minute_bucket=to_timestamp(%s)
+                       AND backend_timestamp <= to_timestamp(%s)
+                       AND (exchange_timestamp <= to_timestamp(%s)
+                            OR (exchange_timestamp IS NULL
+                                AND calculation_version='H1_RUNTIME_BRIDGE_V1'
+                                AND freshness_status='TRUE'
+                                AND (to_jsonb(m)->>'recorded_at')::timestamptz
+                                    BETWEEN backend_timestamp AND to_timestamp(%s)))
+                       ORDER BY backend_timestamp DESC LIMIT 1""", (symbol, bar, ts, ts, ts))
         market = cur.fetchone()
         if not market:
             events.append(("REJECT", dict(f, decision="MISSING_MARKET_MINUTE")))
             return
-        spot, vwap, fresh, exchange, snapshot_id = market
-        f.update(spot=spot, vwap=vwap, snapshot_id=snapshot_id, market_quote_t=exchange.timestamp(),
-                 freshness=fresh in (True, "TRUE") and 0 <= ts-exchange.timestamp() <= 30)
+        spot, vwap, fresh, exchange, recorded, fetch_started, snapshot_id = market
+        observed = (exchange or recorded).timestamp()
+        freshness_bound = (exchange or fetch_started).timestamp()
+        f.update(spot=spot, vwap=vwap, snapshot_id=snapshot_id, market_quote_t=observed,
+                 market_quote_time_source="EXCHANGE" if exchange is not None else "RECORDER_WRITE",
+                 freshness=fresh in (True, "TRUE") and 0 <= ts-freshness_bound <= 30)
         cur.execute("""SELECT expiry,strike,option_type,bid,ask,oi,iv FROM option_snapshot_1m
                        WHERE symbol=%s AND minute_bucket=to_timestamp(%s) AND snapshot_id=%s
                        AND expiry IN (%s,%s) AND abs(quote_age_seconds)<=30

@@ -254,7 +254,9 @@ class WorkerRuntime:
             if not ends or sym not in tokens:
                 continue
             start = datetime.fromtimestamp(ends[0] - 300, IST)
-            stop = datetime.fromtimestamp(ends[-1] - 300, IST)
+            # Cover the full last missing bucket, including single-bucket repairs.
+            # Keep the next bucket out even when the endpoint includes its end.
+            stop = datetime.fromtimestamp(ends[-1] - 1, IST)
             try:
                 candles = kite.historical_data(tokens[sym], start, stop, "5minute")
             except Exception:

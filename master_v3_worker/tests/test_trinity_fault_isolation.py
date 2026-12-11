@@ -106,5 +106,54 @@ class FaultIsolationTest(unittest.TestCase):
                 self.assertFalse(state["positions"])
 
 
+    def test_reconnect_invalidates_entry_cache_preserves_exit_evidence(self):
+        runner = Trinity()
+        key = ("NIFTY", "2026-12-15", 23000, "PE")
+        q = quote(stamp())
+        runner.quotes[key] = q
+        runner.spots["NIFTY"] = (23000, stamp())
+        runner.feed["NIFTY"] = (stamp(), stamp()-120)
+        runner.before_eod[key] = q
+        runner.ticks.append((stamp(), key, q))
+        runner.watched.add(key)
+        runner.interrupt_feed()
+        self.assertFalse(runner.quotes)
+        self.assertFalse(runner.spots)
+        self.assertFalse(runner.feed)
+        self.assertEqual(runner.before_eod[key], q)
+        self.assertEqual(len(runner.ticks), 1)
+        self.assertIn(key, runner.watched)
+
+    def test_restart_gap_accounting_no_backdated_positions(self):
+        runner = Trinity()
+        state, events = initial(), []
+        now = stamp(clock="10:05")
+        rollover(state, now)
+        state["evaluated"] = stamp(clock="10:01")
+        runner.record_evaluation_gap(state, events, now)
+        self.assertEqual(len(events), 1)
+        kind, event = events[0]
+        self.assertEqual(kind, "MISSED_MINUTE_RANGE")
+        self.assertEqual(event["missing_minutes"], 3)
+        self.assertEqual(event["first_missing_ist"], local(now-180).isoformat())
+        self.assertEqual(event["last_missing_ist"], local(now-60).isoformat())
+        self.assertFalse(state["positions"])
+        self.assertFalse(state.get("pending"))
+        state["evaluated"] = now
+        runner.record_evaluation_gap(state, events, now+60)
+        self.assertEqual(len(events), 1)
+
+    def test_late_login_gap_starts_at_current_session_not_previous_day(self):
+        runner = Trinity()
+        state, events = initial(), []
+        now = stamp(clock="09:20")
+        rollover(state, now)
+        state["evaluated"] = stamp(day="2026-12-10", clock="15:01")
+        runner.record_evaluation_gap(state, events, now)
+        self.assertEqual(events[0][1]["missing_minutes"], 4)
+        self.assertEqual(events[0][1]["first_missing_ist"],
+                         local(stamp(clock="09:16")).isoformat())
+
+
 if __name__ == "__main__":
     unittest.main()

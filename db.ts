@@ -146,6 +146,7 @@ export async function dbInit(): Promise<void> {
         snapshot_id TEXT,
         exchange_timestamp TIMESTAMPTZ,
         backend_timestamp TIMESTAMPTZ,
+        recorded_at TIMESTAMPTZ,
         freshness_status TEXT,
         spot_ltp DOUBLE PRECISION,
         spot_open DOUBLE PRECISION,

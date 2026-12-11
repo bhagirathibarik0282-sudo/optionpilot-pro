@@ -37,6 +37,14 @@ class Trinity:
             self.catalog.clear()
             self.lots.clear()
 
+    def interrupt_feed(self):
+        """Invalidate cached entry inputs at a websocket session boundary."""
+        with self.lock:
+            self.quotes.clear()
+            self.spots.clear()
+            self.feed.clear()
+            # Retain watched-position tick history and before-EOD evidence.
+
     def quote(self, meta, tick, now):
         symbol = meta["symbol"]
         stamp = tick.get("exchange_timestamp")
@@ -156,6 +164,7 @@ class Trinity:
             if not 916 <= hm(now) <= 1501 or state.get("evaluated") == minute:
                 self.committed_minute = minute
                 return
+            self.record_evaluation_gap(state, events, minute)
             if now - minute >= 30 or not rt.connected:
                 state["evaluated"] = minute
                 self.committed_minute = minute
@@ -176,6 +185,23 @@ class Trinity:
             self.committed_minute = minute
             self.fill_pending(state, events, quotes, feed, now, missing)
             self.track(state)
+
+    def record_evaluation_gap(self, state, events, minute):
+        """Account for missed evaluation minutes without inventing past trades."""
+        session_start = local(minute).replace(hour=9, minute=16, second=0,
+                                               microsecond=0).timestamp()
+        previous = state.get("evaluated")
+        first = session_start
+        if finite(previous) and session_start <= previous < minute:
+            first = previous + 60
+        if first < minute:
+            events.append(("MISSED_MINUTE_RANGE", dict(
+                date_ist=state["day"], decision="EVALUATION_GAP",
+                first_missing_ist=local(first).isoformat(),
+                last_missing_ist=local(minute-60).isoformat(),
+                missing_minutes=int((minute-first)//60),
+                affected_symbols=list(COST), affected_engines=[PANIC, MWR, MASTER],
+                signal_ist=local(minute).isoformat())))
 
     def track(self, state):
         self.has_open = bool(state["positions"] or state.get("pending"))

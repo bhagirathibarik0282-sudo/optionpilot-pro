@@ -6,7 +6,7 @@ import time
 from datetime import datetime
 from fastapi import Response
 from trinity import (COST, MASTER, MWR, PANIC, admit, hm, local,
-                     mark, quote_ok, signals, strike_for)
+                     mark, quote_ok, signals, strike_for, finite)
 from trinity_store import Ledger
 from trinity_features import observe
 from trinity import eligible
@@ -238,7 +238,14 @@ class Trinity:
                        ORDER BY backend_timestamp DESC LIMIT 1""", (symbol, bar, ts, ts, ts))
         market = cur.fetchone()
         if not market:
-            events.append(("REJECT", dict(f, decision="MISSING_MARKET_MINUTE")))
+            # PANIC/MWR require the recorder snapshot; Master can still maintain
+            # its independent spot history and diagnose its live-input signal.
+            # No new position may bypass the existing recorder freshness gate.
+            for engine in (PANIC, MWR):
+                events.append(("REJECT", dict(f, engine=engine, decision="MISSING_MARKET_MINUTE")))
+            f["freshness"] = False
+            self.evaluate_master(state, events, quotes, causal, f, now, spots,
+                                 recorder_blocked=True)
             return
         spot, vwap, fresh, exchange, recorded, fetch_started, snapshot_id = market
         observed = (exchange or recorded).timestamp()
@@ -265,14 +272,24 @@ class Trinity:
             f.update(features)
             self.decide(state, events, f, (PANIC, MWR))
         else:
-            events.append(("REJECT", dict(f, decision="NO_COMMON_ATM")))
+            for engine in (PANIC, MWR):
+                events.append(("REJECT", dict(f, engine=engine, decision="NO_COMMON_ATM")))
+        self.evaluate_master(state, events, quotes, causal, f, now, spots)
+
+    def evaluate_master(self, state, events, quotes, causal, f, now, spots,
+                        recorder_blocked=False):
+        f = dict(f)
+        symbol, expiry, ts = f["symbol"], f["expiry"], f["feature_minute"]
+        if recorder_blocked:
+            f["admission_block"] = "MISSING_MARKET_MINUTE"
         f.update(causal)
         # Master V3 uses the nearest valid contract, its OI wall, and the running
         # mean of sampled spots from the existing worker. Recorder VWAP is retained
         # separately for the other two engines.
-        f["archive_vwap"] = f["vwap"]
+        f["archive_vwap"] = f.get("vwap")
         live_spot = spots.get(symbol)
-        if not live_spot or not 0 <= now - live_spot[1] <= 30:
+        if (not live_spot or not finite(live_spot[0]) or live_spot[0] <= 0
+                or not finite(live_spot[1]) or not 0 <= now - live_spot[1] <= 30):
             events.append(("REJECT", dict(f, engine=MASTER, decision="SPOT_STALE")))
             return
         spot = f["spot"] = live_spot[0]
@@ -295,6 +312,13 @@ class Trinity:
             return
         if causal.get("last_bar_close_ep", 0) > ts:
             events.append(("REJECT", dict(f, engine=MASTER, decision="FUTURE_CAUSAL_BAR")))
+            return
+        if recorder_blocked:
+            # Diagnostic only: retain the original entry safety gate. Never enqueue.
+            candidate = next((sig for sig in signals(f) if sig[0] == MASTER), None)
+            events.append(("REJECT", dict(f, engine=MASTER,
+                          decision="MASTER_RECORDER_GATE_BLOCK",
+                          would_signal=candidate is not None)))
             return
         self.decide(state, events, f, (MASTER,))
 

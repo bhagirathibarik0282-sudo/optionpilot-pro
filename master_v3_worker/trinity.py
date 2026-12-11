@@ -84,9 +84,13 @@ def rollover(s, ts):
         s.update(day=day.isoformat(), daily=0., day_stop=False, counts={}, stops={}, exits={}, entries={}, features={}, spot_samples={})
 
 
-def quote_ok(q, now):
+def bid_ok(q, now):
     return bool(q and finite(q.get("ts")) and 0 <= now - q["ts"] <= 30
-                and finite(q.get("bid")) and q["bid"] > 0
+                and q.get("received", q["ts"]) <= now and finite(q.get("bid")) and q["bid"] > 0)
+
+
+def quote_ok(q, now):
+    return bool(bid_ok(q, now)
                 and finite(q.get("ask")) and q["ask"] >= q["bid"]
                 and finite(q.get("ltp")) and q["ltp"] > 0)
 
@@ -158,7 +162,8 @@ def mark(s, quotes, now):
     missing = set()
     for k, p in s["positions"].items():
         q = quotes.get((p["symbol"], p["expiry"], p["strike"], p["side"]))
-        if quote_ok(q, now):
+        if bid_ok(q, now):
+            p["exit_quote_t"] = q["ts"]
             p["bid"] = q["bid"]
             p["peak"] = max(p["peak"], q["bid"])
         else:

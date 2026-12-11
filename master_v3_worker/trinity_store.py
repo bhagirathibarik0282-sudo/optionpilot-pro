@@ -64,7 +64,8 @@ class Ledger:
     def export(self, day, fmt):
         with self.connection() as cur:
             cur.execute("SELECT kind,payload FROM trinity_events WHERE day=%s ORDER BY id", (day,))
-            rows = [dict(payload, event=kind) for kind, payload in cur.fetchall()]
+            rows = [dict(dict.fromkeys(FIELDS), **dict(payload, event=kind))
+                    for kind, payload in cur.fetchall()]
         if fmt == "json":
             return json.dumps(rows, allow_nan=False)
         out = io.StringIO()

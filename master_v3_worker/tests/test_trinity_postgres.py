@@ -30,3 +30,50 @@ class LedgerTest(unittest.TestCase):
             rows = json.loads(restored.export(day,"json"))
             self.assertEqual([row["decision"] for row in rows],["FEED"])
             self.assertIn("latency_ms",restored.export(day,"csv").splitlines()[0])
+
+    def test_recorder_bar_to_mwr_fill(self):
+        from unittest.mock import patch
+        from trinity import initial, local, rollover
+        from trinity_runtime import Trinity
+        from trinity_store import Ledger
+        from test_trinity_paper import stamp, quote
+
+        end = stamp(clock="10:00")
+        day = local(end).date()
+        from datetime import timedelta
+        current, following = day+timedelta(days=4),day+timedelta(days=11)
+        item = current, following, day
+        state, events = initial(), []
+        rollover(state,end)
+        runner = Trinity()
+        runner.lots["NIFTY",current.isoformat(),23000,"CE"] = 65
+        with patch.dict(os.environ, TRINITY_DATABASE_URL=os.environ["TRINITY_TEST_DATABASE_URL"]):
+            with Ledger().connection() as cur:
+                cur.execute("""CREATE TEMP TABLE market_snapshot_1m (
+                    symbol text, minute_bucket timestamptz, exchange_timestamp timestamptz,
+                    backend_timestamp timestamptz, spot_ltp float, vwap float,
+                    freshness_status text, snapshot_id text)""")
+                cur.execute("""CREATE TEMP TABLE option_snapshot_1m (
+                    symbol text,minute_bucket timestamptz,snapshot_id text,expiry date,strike int,
+                    option_type text,bid float,ask float,oi int,iv float,
+                    quote_age_seconds int,quote_timestamp timestamptz)""")
+                for i in range(2):
+                    ts=end+60*i
+                    cur.execute("""INSERT INTO market_snapshot_1m VALUES
+                        ('NIFTY',to_timestamp(%s),to_timestamp(%s),to_timestamp(%s),
+                         23001,23000,'TRUE','snapshot')""",(ts-60,ts-5,ts-4))
+                    for exp,k,side in [(current,23000,'CE'),(current,23000,'PE'),
+                                       (following,23000+50*i,'CE'),(following,23000,'PE')]:
+                        cur.execute("""INSERT INTO option_snapshot_1m VALUES
+                            ('NIFTY',to_timestamp(%s),'snapshot',%s,%s,%s,
+                             99.9,100,50,13,0,to_timestamp(%s))""",(ts-60,exp,k,side,ts-5))
+                    f=dict(date_ist=day.isoformat(),symbol='NIFTY',signal_t=ts)
+                    with patch("trinity_runtime.time.time",return_value=ts+0.1):
+                        runner.evaluate(cur,state,events,{}, {},item,f,ts+0.1,{})
+        self.assertEqual(len(state['pending']),1)
+        key=('NIFTY',current.isoformat(),23000,'CE')
+        runner.fill_pending(state,events,{key:quote(ts+1)},{'NIFTY':(ts+1,ts-200)},ts+1,set())
+        position=next(iter(state['positions'].values()))
+        self.assertEqual((position['engine'],position['lot_size']),('MWR_ATM',65))
+        self.assertTrue(position['nw_bull_shift'])
+        self.assertEqual(position['latency_ms'],900)

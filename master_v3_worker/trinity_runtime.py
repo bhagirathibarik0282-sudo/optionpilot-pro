@@ -19,6 +19,7 @@ class Trinity:
         self.lock = threading.Lock()
         self.quotes = {}
         self.ticks = deque()
+        self.before_eod = {}
         self.watched = set()
         self.spots = {}
         self.feed = {}
@@ -30,6 +31,7 @@ class Trinity:
     def reset(self):
         with self.lock:
             self.quotes.clear()
+            self.before_eod.clear()
             self.spots.clear()
             self.feed.clear()
             self.catalog.clear()
@@ -45,9 +47,9 @@ class Trinity:
             stamp = stamp.replace(tzinfo=IST)
         depth = tick.get("depth") or {}
         buys, sells = depth.get("buy") or [], depth.get("sell") or []
-        if not buys or not sells:
+        if not buys:
             return
-        q = dict(ts=stamp.timestamp(), bid=buys[0]["price"], ask=sells[0]["price"],
+        q = dict(ts=stamp.timestamp(), bid=buys[0]["price"], ask=sells[0]["price"] if sells else None,
                  ltp=tick.get("last_price"), oi=tick.get("oi"), received=now)
         key = (symbol, meta["expiry"], meta["strike"], meta["side"])
         with self.lock:
@@ -55,6 +57,8 @@ class Trinity:
             if previous and previous["ts"] > q["ts"]:
                 return
             self.quotes[key] = q
+            if hm(now) < 1515 and hm(now) >= 1514:
+                self.before_eod[key] = q
             if key in self.watched:
                 self.ticks.append((now, key, q))
             if quote_ok(q, now):
@@ -71,10 +75,12 @@ class Trinity:
                     ledger.start()
                     self.ledger = ledger
                 self.ack_through = None
+                poll_started = time.time()
                 self.step(rt)
                 with self.lock:
                     while self.ticks and self.ack_through is not None and self.ticks[0][0] <= self.ack_through:
                         self.ticks.popleft()
+                self.last_poll = poll_started
                 self.last_evaluation = getattr(self, "committed_minute", None)
                 self.status = "PAPER"
             except Exception as exc:
@@ -96,13 +102,38 @@ class Trinity:
                 quotes, feed, catalog = self.quotes.copy(), self.feed.copy(), self.catalog.copy()
                 ticks = [tick for tick in self.ticks if tick[0] <= now]
                 spots = self.spots.copy()
+                before_eod = self.before_eod.copy()
+            deadline = local(now).replace(hour=15, minute=15, second=0, microsecond=0).timestamp()
+            previous_poll = getattr(self, "last_poll", None)
+            crossed = previous_poll is not None and previous_poll < deadline <= now
+            on_time = crossed and now-previous_poll <= 1
+            def squareoff():
+                closed, absent = mark(state, before_eod, deadline)
+                events.extend(("EXIT", dict(r, processed_ist=local(now).isoformat())) for r in closed)
+                for key in absent:
+                    p = state["positions"][key]
+                    if not p.get("unpriced_reported"):
+                        events.append(("UNPRICED_EXIT", dict(p, decision="EOD_1515")))
+                        p["unpriced_reported"] = True
+
             for received, key, q in ticks:
-                if received > now:
-                    break
+                if on_time and received >= deadline:
+                    squareoff()
+                    on_time = False
                 # Apply each observed bid in receipt order, with other positions at their
                 # last processed marks. Never use a later quote to trigger an earlier exit.
                 exited, _ = mark(state, {key: q}, received)
-                events.extend(("EXIT", r) for r in exited)
+                for r in exited:
+                    if r["exit_reason"] == "EOD_1515" and received > deadline:
+                        events.append(("MISSED_DEADLINE", dict(r, decision="EOD_1515")))
+                    events.append(("EXIT", r))
+            if on_time:
+                squareoff()
+            if now > deadline:
+                for pos in state["positions"].values():
+                    if not pos.get("unpriced_reported"):
+                        events.append(("MISSED_DEADLINE", dict(pos, decision="EOD_1515")))
+                        pos["unpriced_reported"] = True
             closed, missing = mark(state, quotes, now)
             events.extend(("EXIT", r) for r in closed)
             self.has_open = bool(state["positions"])
@@ -214,6 +245,8 @@ class Trinity:
             book[k,side.strip()] = dict(bid=bid, ask=ask, oi=oi, iv=iv)
         memory = state.setdefault("features", {}).setdefault(symbol+"/"+expiry, {})
         features = observe(memory, symbol, bar, spot, cw, nw)
+        decision_t = time.time()
+        f.update(signal_t=decision_t, signal_ist=local(decision_t).isoformat())
         if features:
             f.update(features)
             self.decide(state, events, f, (PANIC, MWR))

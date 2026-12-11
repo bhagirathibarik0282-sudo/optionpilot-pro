@@ -99,6 +99,16 @@ class TrinityTests(unittest.TestCase):
         closed, _ = mark(self.state, {key: quote(deadline,101,101.1)}, deadline)
         self.assertEqual((closed[0]["exit_reason"],closed[0]["net_pnl_inr"]), ("EOD_1515",-75))
 
+    def test_live_lot_transition_and_exit_with_bid_only(self):
+        self.t = stamp("2027-01-04")
+        rollover(self.state,self.t)
+        self.f.update(symbol="SENSEX",expiry="2027-01-08",lot_size=20,signal_t=self.t-1)
+        self.assertEqual(self.open(),"LOT_MASTER_MISMATCH")
+        self.assertEqual(self.open(lot_size=25),"OPEN")
+        key=("SENSEX", self.f["expiry"], 22900, "CE")
+        closed,_=mark(self.state,{key:dict(ts=self.t+1,bid=84)},self.t+1)
+        self.assertEqual(closed[0]["net_pnl_inr"],-535)
+
     def test_locked_exits(self):
         for engine, leg, peak, bid, why in [(MASTER,SX,110,102.3,"TRAIL_DYN"),
                 (MASTER,PE,112,100,"TRAIL_BE"), (MASTER,PE,120,120,"TGT"),

@@ -1,0 +1,83 @@
+"""Fault-isolation regression: actual worker, mock recorder, no broker or production DB."""
+import unittest
+from datetime import timedelta
+from unittest.mock import Mock, patch
+
+from trinity import MASTER, MWR, PANIC, initial, local, rollover
+from trinity_runtime import Trinity
+from test_trinity_paper import stamp, quote
+
+
+class FaultIsolationTest(unittest.TestCase):
+    def scenario(self, symbol, market=True, stale=False, future_causal=False):
+        ts = stamp(clock="11:31" if symbol == "NIFTY" else "10:01")
+        now = ts + 0.1
+        day = local(ts).date()
+        expiry = day + timedelta(days=4)
+        following = day + timedelta(days=11)
+        spot = 23010 if symbol == "NIFTY" else 80100
+        wall = 22950 if symbol == "NIFTY" else 80000
+        atm = 23000 if symbol == "NIFTY" else 80100
+        side = "PE" if symbol == "NIFTY" else "CE"
+        state, events = initial(), []
+        rollover(state, ts)
+        state["spot_samples"][symbol] = [spot + 100, 1]
+        quotes = {}
+        for strike, oi in [(wall, 1000), (atm, 50)]:
+            q = quote(ts)
+            q["oi"] = oi
+            quotes[(symbol, expiry.isoformat(), strike, side)] = q
+        cur = Mock()
+        receipt = local(ts - 2)
+        cur.fetchone.return_value = (spot, spot - 1, "TRUE", receipt, receipt,
+                                     receipt, "s1") if market else None
+        cur.fetchall.return_value = []
+        runner = Trinity()
+        causal = dict(nifty_bear="CAUSAL_FALL", sensex_bull="CAUSAL_RISE",
+                      last_bar_close_ep=ts + 1 if future_causal else ts - 60)
+        f = dict(symbol=symbol, date_ist=day.isoformat(), signal_t=ts, freshness=False)
+        with patch("trinity_runtime.time.time", return_value=now):
+            runner.evaluate(cur, state, events, quotes, causal,
+                            (expiry, following, day), f, now,
+                            {symbol: (spot, ts - 31 if stale else ts)})
+        return state, events, spot
+
+    def test_missing_market_nifty_diagnoses_signal_without_admission(self):
+        state, events, spot = self.scenario("NIFTY", market=False)
+        self.assertEqual(state["spot_samples"]["NIFTY"], [2 * spot + 100, 2])
+        self.assertEqual([r["engine"] for _, r in events], [PANIC, MWR, MASTER])
+        self.assertEqual(events[-1][1]["decision"], "MASTER_RECORDER_GATE_BLOCK")
+        self.assertTrue(events[-1][1]["would_signal"])
+        self.assertFalse(state.get("pending"))
+        self.assertFalse(state["positions"])
+
+    def test_missing_market_sensex_diagnoses_signal_without_admission(self):
+        state, events, spot = self.scenario("SENSEX", market=False)
+        self.assertEqual(state["spot_samples"]["SENSEX"], [2 * spot + 100, 2])
+        self.assertEqual(events[-1][1]["decision"], "MASTER_RECORDER_GATE_BLOCK")
+        self.assertTrue(events[-1][1]["would_signal"])
+        self.assertFalse(state.get("pending"))
+
+    def test_stale_spot_does_not_advance_average(self):
+        state, events, spot = self.scenario("NIFTY", market=False, stale=True)
+        self.assertEqual(state["spot_samples"]["NIFTY"], [spot + 100, 1])
+        self.assertEqual(events[-1][1]["decision"], "SPOT_STALE")
+        self.assertFalse(state.get("pending"))
+
+    def test_future_causal_bar_does_not_queue(self):
+        state, events, _ = self.scenario("SENSEX", market=False, future_causal=True)
+        self.assertEqual(events[-1][1]["decision"], "FUTURE_CAUSAL_BAR")
+        self.assertFalse(state.get("pending"))
+
+    def test_normal_recorder_path_still_queues_master(self):
+        for symbol in ("NIFTY", "SENSEX"):
+            with self.subTest(symbol=symbol):
+                state, events, spot = self.scenario(symbol)
+                self.assertEqual(state["spot_samples"][symbol], [2 * spot + 100, 2])
+                self.assertEqual([sig[0] for _, sig in state["pending"]], [MASTER])
+                self.assertTrue(state["pending"][0][0]["freshness"])
+                self.assertFalse(state["positions"])
+
+
+if __name__ == "__main__":
+    unittest.main()

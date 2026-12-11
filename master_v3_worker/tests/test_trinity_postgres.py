@@ -89,3 +89,50 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual((position['engine'],position['lot_size']),('MWR_ATM',65))
         self.assertTrue(position['nw_bull_shift'])
         self.assertEqual(position['latency_ms'],900)
+
+
+    def test_bounded_history_recovery_requires_version_write_proof(self):
+        from datetime import timedelta
+        from unittest.mock import patch
+        from trinity import local
+        from trinity_runtime import Trinity
+        from trinity_store import Ledger
+        from test_trinity_paper import stamp
+
+        bar = stamp(clock="09:17")
+        day = local(bar).date()
+        current, following = day+timedelta(days=4), day+timedelta(days=11)
+        runner = Trinity()
+        with patch.dict(os.environ, TRINITY_DATABASE_URL=os.environ["TRINITY_TEST_DATABASE_URL"]):
+            with Ledger().connection() as cur:
+                cur.execute("""CREATE TEMP TABLE market_snapshot_1m (
+                    symbol text, minute_bucket timestamptz, exchange_timestamp timestamptz,
+                    backend_timestamp timestamptz, spot_ltp float, vwap float,
+                    freshness_status text, snapshot_id text, recorded_at timestamptz)""")
+                cur.execute("""CREATE TEMP TABLE option_snapshot_1m (
+                    symbol text,minute_bucket timestamptz,snapshot_id text,expiry date,strike int,
+                    option_type text,bid float,ask float,oi int,iv float,
+                    quote_age_seconds int,quote_timestamp timestamptz,recorded_at timestamptz)""")
+                for t in (bar-120, bar-60):
+                    cur.execute("""INSERT INTO market_snapshot_1m VALUES
+                        ('NIFTY',to_timestamp(%s),NULL,to_timestamp(%s),23001,23000,
+                         'TRUE','s',to_timestamp(%s))""", (t,t+35,t+45))
+                    for exp,k,side in [(current,23000,'CE'),(current,23000,'PE'),
+                                       (current,22800,'PE'),(current,23200,'CE'),
+                                       (following,23000,'CE'),(following,23000,'PE')]:
+                        cur.execute("""INSERT INTO option_snapshot_1m VALUES
+                          ('NIFTY',to_timestamp(%s),'s',%s,%s,%s,99.9,100,50,13,0,
+                           to_timestamp(%s),to_timestamp(%s))""",(t,exp,k,side,t+40,t+50))
+                memory = {}
+                self.assertEqual(runner.recover_history(cur,memory,'NIFTY',bar,current,following),2)
+                self.assertEqual([r['t'] for r in memory['history']], [bar-120,bar-60])
+                # Repeated call must not duplicate recovered observations.
+                self.assertEqual(runner.recover_history(cur,memory,'NIFTY',bar,current,following),0)
+                for value in (None, local(bar+1)):
+                    with self.subTest(recorded_at=value):
+                        cur.execute("""UPDATE option_snapshot_1m SET recorded_at=%s
+                            WHERE minute_bucket=to_timestamp(%s) AND expiry=%s AND strike=23000
+                            AND option_type='CE'""", (value,bar-60,current))
+                        missing = {}
+                        self.assertEqual(runner.recover_history(cur,missing,'NIFTY',bar,current,following),0)
+                        self.assertEqual(missing,{})

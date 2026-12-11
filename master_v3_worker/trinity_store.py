@@ -1,0 +1,75 @@
+"""Atomic PAPER ledger. A commit contains its decision log and recoverable portfolio."""
+import csv
+import io
+import json
+import os
+import threading
+from contextlib import contextmanager
+
+import psycopg2
+from psycopg2.extras import Json
+from trinity import initial
+
+FIELDS = ("date_ist engine leg symbol side strike signal_ist entry_ist exit_ist latency_ms "
+          "entry_ask exit_bid spread_pct exit_reason lot_size raw_pts cost_inr net_pnl_inr "
+          "iv_skew cw_wall_oi_chg_5m_pct nw_bull_shift expiry decision").split()
+
+
+class Ledger:
+    def __init__(self):
+        self.sessions = threading.local()
+        self.url = os.getenv("TRINITY_DATABASE_URL") or os.environ["DATABASE_URL"]
+
+    @contextmanager
+    def connection(self):
+        conn = getattr(self.sessions, "conn", None)
+        if conn is None or conn.closed:
+            conn = psycopg2.connect(self.url, connect_timeout=3, options="-c statement_timeout=3000")
+            self.sessions.conn = conn
+        try:
+            with conn:
+                with conn.cursor() as cur:
+                    yield cur
+        except psycopg2.Error:
+            conn.close()
+            raise
+
+    def start(self):
+        with self.connection() as cur:
+            # Verify the recorder database before creating audit tables.
+            cur.execute("SELECT minute_bucket, freshness_status, vwap FROM market_snapshot_1m LIMIT 0")
+            cur.execute("""CREATE TABLE IF NOT EXISTS trinity_risk_state
+                        (id integer PRIMARY KEY CHECK (id = 1), state jsonb NOT NULL)""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS trinity_events
+                        (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                        day date NOT NULL, kind text NOT NULL, payload jsonb NOT NULL)""")
+            cur.execute("CREATE INDEX IF NOT EXISTS trinity_events_day ON trinity_events(day,id)")
+            cur.execute("INSERT INTO trinity_risk_state VALUES (1,%s) ON CONFLICT DO NOTHING",
+                        (Json(initial()),))
+
+    @contextmanager
+    def transaction(self):
+        with self.connection() as cur:
+            cur.execute("SELECT state FROM trinity_risk_state WHERE id=1 FOR UPDATE")
+            state = cur.fetchone()[0]
+            before = json.dumps(state, sort_keys=True)
+            events = []
+            yield cur, state, events
+            if json.dumps(state, sort_keys=True) != before:
+                cur.execute("UPDATE trinity_risk_state SET state=%s WHERE id=1", (Json(state),))
+            for kind, event in events:
+                cur.execute("INSERT INTO trinity_events(day,kind,payload) VALUES(%s,%s,%s)",
+                            (event["date_ist"], kind, Json(event)))
+
+    def export(self, day, fmt):
+        with self.connection() as cur:
+            cur.execute("SELECT kind,payload FROM trinity_events WHERE day=%s ORDER BY id", (day,))
+            rows = [dict(payload, event=kind) for kind, payload in cur.fetchall()]
+        if fmt == "json":
+            return json.dumps(rows, allow_nan=False)
+        out = io.StringIO()
+        columns = ["event", *FIELDS, *sorted(set().union(*(r.keys() for r in rows)) - set(FIELDS) - {"event"})]
+        writer = csv.DictWriter(out, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(rows)
+        return out.getvalue()

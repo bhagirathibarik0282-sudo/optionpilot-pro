@@ -9,7 +9,9 @@ from test_trinity_paper import stamp, quote
 
 
 class FaultIsolationTest(unittest.TestCase):
-    def scenario(self, symbol, market=True, stale=False, future_causal=False):
+    def scenario(self, symbol, market=True, stale=False, future_causal=False,
+                 market_status="TRUE", market_age=2, market_spot=None,
+                 market_vwap=None, snapshot_id="s1"):
         ts = stamp(clock="11:31" if symbol == "NIFTY" else "10:01")
         now = ts + 0.1
         day = local(ts).date()
@@ -28,9 +30,12 @@ class FaultIsolationTest(unittest.TestCase):
             q["oi"] = oi
             quotes[(symbol, expiry.isoformat(), strike, side)] = q
         cur = Mock()
-        receipt = local(ts - 2)
-        cur.fetchone.return_value = (spot, spot - 1, "TRUE", receipt, receipt,
-                                     receipt, "s1") if market else None
+        receipt = local(ts - market_age)
+        cur.fetchone.return_value = (
+            spot if market_spot is None else market_spot,
+            spot - 1 if market_vwap is None else market_vwap,
+            market_status, receipt, receipt, receipt, snapshot_id
+        ) if market else None
         cur.fetchall.return_value = []
         runner = Trinity()
         causal = dict(nifty_bear="CAUSAL_FALL", sensex_bull="CAUSAL_RISE",
@@ -68,6 +73,28 @@ class FaultIsolationTest(unittest.TestCase):
         state, events, _ = self.scenario("SENSEX", market=False, future_causal=True)
         self.assertEqual(events[-1][1]["decision"], "FUTURE_CAUSAL_BAR")
         self.assertFalse(state.get("pending"))
+
+    def test_invalid_recorder_does_not_contaminate_feature_history(self):
+        cases = [
+            ({"market_status": "FALSE"}, "MARKET_STALE"),
+            ({"market_age": 31}, "MARKET_STALE"),
+            ({"market_spot": 0}, "MARKET_INVALID_PRICE"),
+            ({"market_vwap": 0}, "MARKET_INVALID_PRICE"),
+            ({"snapshot_id": ""}, "MARKET_SNAPSHOT_ID_MISSING"),
+        ]
+        for symbol in ("NIFTY", "SENSEX"):
+            for args, reason in cases:
+                with self.subTest(symbol=symbol, reason=reason, args=args):
+                    state, events, spot = self.scenario(symbol, **args)
+                    self.assertFalse(state["features"])
+                    self.assertFalse(state.get("pending"))
+                    self.assertFalse(state["positions"])
+                    self.assertEqual([r["decision"] for _, r in events[:2]],
+                                     [reason, reason])
+                    self.assertEqual(events[-1][1]["admission_block"], reason)
+                    self.assertFalse(events[-1][1]["freshness"])
+                    self.assertEqual(state["spot_samples"][symbol],
+                                     [2 * spot + 100, 2])
 
     def test_normal_recorder_path_still_queues_master(self):
         for symbol in ("NIFTY", "SENSEX"):

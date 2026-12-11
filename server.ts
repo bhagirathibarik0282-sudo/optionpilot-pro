@@ -6794,54 +6794,47 @@ async function fetchIndexData(
       console.error(`[${symbol}] Sector breadth error:`, err instanceof Error ? err.message : err);
     }
 
-    // Fetch option premiums for available expiries
+    // Request the same contracts together, through the existing Kite quote limiter.
+    const optExchange = EXCHANGE_CODES[symbol as keyof typeof EXCHANGE_CODES];
+    const strikeRadius = symbol === "BANKNIFTY" ? 6 : 10;
+    const strikeList = Array.from({ length: 2 * strikeRadius + 1 },
+      (_, i) => baseMetrics.atmStrike + (i - strikeRadius) * strikeStep);
+    const expiryRequests = [];
     for (const [expiryName, expiryDate] of Object.entries(expiryMap)) {
-      if (!expiryDate) {
-        console.log(`[${symbol}] Skipping ${expiryName} (no expiry available)`);
-        continue;
+      if (!expiryDate) continue;
+      const optionMap = buildOptionMap(instruments, symbol, expiryDate);
+      const ceInstruments: Record<number, Instrument> = {};
+      const peInstruments: Record<number, Instrument> = {};
+      const symbolsToFetch: string[] = [];
+      for (const strike of strikeList) {
+        const ce = optionMap.get(`${strike}_CE`);
+        const pe = optionMap.get(`${strike}_PE`);
+        if (ce) {
+          ceInstruments[strike] = ce;
+          symbolsToFetch.push(`${optExchange}:${ce.tradingsymbol}`);
+        }
+        if (pe) {
+          peInstruments[strike] = pe;
+          symbolsToFetch.push(`${optExchange}:${pe.tradingsymbol}`);
+        }
       }
+      expiryRequests.push({ expiryName, expiryDate, ceInstruments, peInstruments, symbolsToFetch });
+    }
+    const batchSymbols = [...new Set(expiryRequests.flatMap(request => request.symbolsToFetch))];
+    let batchReceivedAt: string | null = null;
+    const batchQuotes = batchSymbols.length > 0 && batchSymbols.length <= 500
+      ? await fetchKiteQuote(accessToken, batchSymbols, 2,
+          receiptPilot ? at => { batchReceivedAt = at; } : undefined)
+      : null;
 
-      const expiryDateObj = parseExpiryDate(expiryDate);
+    for (const { expiryName, expiryDate, ceInstruments, peInstruments, symbolsToFetch } of expiryRequests) {
       const expiry: ExpiryData = {
         expiry: expiryName,
-        expiryDate: expiryDateObj || new Date(),
+        expiryDate: parseExpiryDate(expiryDate) || new Date(),
         ceStrikes: [],
         peStrikes: [],
       };
-
       try {
-        console.log(
-          `[${symbol}] Fetching ${expiryName} options (${expiryDate}): ATM ${baseMetrics.atmStrike} ${symbol === "BANKNIFTY" ? "±6" : "±10"} strikes`
-        );
-
-        const optExchange = EXCHANGE_CODES[symbol as keyof typeof EXCHANGE_CODES];
-        const optionMap = buildOptionMap(instruments, symbol, expiryDate);
-
-        // ATM-2, ATM-1, ATM, ATM+1, ATM+2
-        // BankNifty: ATM±6. NIFTY/SENSEX: ATM±10 (spec's "detailed table" range).
-        const offsets =
-          symbol === "BANKNIFTY"
-            ? [-6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6]
-            : [-10, -9, -8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
-        const strikeList = offsets.map((o) => baseMetrics.atmStrike + o * strikeStep);
-
-        const ceInstruments: Record<number, Instrument> = {};
-        const peInstruments: Record<number, Instrument> = {};
-        const symbolsToFetch: string[] = [];
-
-        for (const strike of strikeList) {
-          const ce = optionMap.get(`${strike}_CE`);
-          const pe = optionMap.get(`${strike}_PE`);
-          if (ce) {
-            ceInstruments[strike] = ce;
-            symbolsToFetch.push(`${optExchange}:${ce.tradingsymbol}`);
-          }
-          if (pe) {
-            peInstruments[strike] = pe;
-            symbolsToFetch.push(`${optExchange}:${pe.tradingsymbol}`);
-          }
-        }
-
         if (symbolsToFetch.length === 0) {
           console.warn(
             `[${symbol}] No CE/PE instruments found for ${expiryName} (${expiryDate})`
@@ -6852,8 +6845,8 @@ async function fetchIndexData(
           continue;
         }
 
-        let optionReceivedAt: string | null = null;
-        const optionQuotes = await fetchKiteQuote(accessToken, symbolsToFetch, 2,
+        let optionReceivedAt: string | null = batchReceivedAt;
+        const optionQuotes = batchQuotes ?? await fetchKiteQuote(accessToken, symbolsToFetch, 2,
           receiptPilot ? at => { optionReceivedAt = at; } : undefined);
 
         if (optionQuotes) {

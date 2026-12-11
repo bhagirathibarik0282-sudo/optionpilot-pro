@@ -146,6 +146,7 @@ export async function dbInit(): Promise<void> {
         snapshot_id TEXT,
         exchange_timestamp TIMESTAMPTZ,
         backend_timestamp TIMESTAMPTZ,
+        recorded_at TIMESTAMPTZ,
         freshness_status TEXT,
         spot_ltp DOUBLE PRECISION,
         spot_open DOUBLE PRECISION,
@@ -168,6 +169,7 @@ export async function dbInit(): Promise<void> {
         created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
         UNIQUE(symbol, minute_bucket)
       );
+      ALTER TABLE market_snapshot_1m ADD COLUMN IF NOT EXISTS recorded_at TIMESTAMPTZ;
       CREATE INDEX IF NOT EXISTS idx_market_snapshot_1m_symbol_time ON market_snapshot_1m (symbol, minute_bucket DESC);
 
       CREATE TABLE IF NOT EXISTS option_snapshot_1m (
@@ -375,9 +377,9 @@ export async function dbUpsertMarketSnapshot1m(row: MarketSnapshot1mRow): Promis
         symbol, minute_bucket, snapshot_id, exchange_timestamp, backend_timestamp, freshness_status,
         spot_ltp, spot_open, spot_high, spot_low, spot_prev_close, vwap, pdh, pdl, gap_percent,
         future_ltp, future_vwap, future_oi, future_oi_change, future_volume, future_basis,
-        india_vix, india_vix_change, calculation_version
+        india_vix, india_vix_change, calculation_version, recorded_at
       ) VALUES (
-        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24
+        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,clock_timestamp()
       ) ON CONFLICT (symbol, minute_bucket) DO UPDATE SET
         snapshot_id=EXCLUDED.snapshot_id, exchange_timestamp=EXCLUDED.exchange_timestamp,
         backend_timestamp=EXCLUDED.backend_timestamp, freshness_status=EXCLUDED.freshness_status,
@@ -387,7 +389,8 @@ export async function dbUpsertMarketSnapshot1m(row: MarketSnapshot1mRow): Promis
         future_ltp=EXCLUDED.future_ltp, future_vwap=EXCLUDED.future_vwap, future_oi=EXCLUDED.future_oi,
         future_oi_change=EXCLUDED.future_oi_change, future_volume=EXCLUDED.future_volume,
         future_basis=EXCLUDED.future_basis, india_vix=EXCLUDED.india_vix,
-        india_vix_change=EXCLUDED.india_vix_change, calculation_version=EXCLUDED.calculation_version
+        india_vix_change=EXCLUDED.india_vix_change, calculation_version=EXCLUDED.calculation_version,
+        recorded_at=clock_timestamp()
       WHERE market_snapshot_1m.calculation_version IS DISTINCT FROM 'H1_RUNTIME_BRIDGE_V1'
          OR EXCLUDED.calculation_version IS DISTINCT FROM 'STORAGE_V3_PHASE1'
     `, [

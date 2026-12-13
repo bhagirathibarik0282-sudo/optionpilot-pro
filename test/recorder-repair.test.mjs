@@ -33,7 +33,7 @@ test('actual H1 writer keeps raw stale leg but changes only its option quality',
  const options=[],chains=[],markets=[];
  const c=vm.createContext({console,premiumRecordStatus,sourceQuoteAgeSeconds,
   openingGapPercent:()=>null,dbInsert:async()=>{},dbUpsertMarketSnapshot1m:async r=>markets.push(r),
-  dbUpsertOptionSnapshot1m:async r=>options.push(r),dbUpsertChainState1m:async r=>chains.push(r),
+  dbUpsertOptionSnapshots1m:async rows=>options.push(...rows),dbUpsertChainState1m:async r=>chains.push(r),
  });
  vm.runInContext(moduleCode('market-session-calendar.ts'),c);
  vm.runInContext(moduleCode('futures-vwap-acceptance.ts'),c);

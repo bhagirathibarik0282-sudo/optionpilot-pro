@@ -1,5 +1,6 @@
 name: Recorded Observation Memory CI
 on:
+  workflow_call:
   pull_request:
     paths: ['intraday-observation-memory*.ts', 'h1-runtime-bridge.ts', 'test/intraday-observation-memory.test.ts', 'cas-closing-memory*.ts', 'db.ts', 'research-router.ts', 'server.ts', 'business-dashboard-v1-view.ts', 'test/cas-closing-memory*.ts', 'test/cas-option-writer-precedence*', '.github/workflows/cas-closing-memory-ci.yml']
   push:

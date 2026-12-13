@@ -61,14 +61,14 @@ dbSource = replaceRequired(
 );
 dbSource = replaceRequired(
   dbSource,
-  `        quote_timestamp, quote_age_seconds, liquidity_status, validation_status, calculation_version\n      )`,
-  `        quote_timestamp, quote_age_seconds, liquidity_status, validation_status, calculation_version, bid_qty, ask_qty\n      )`,
+  `        quote_timestamp, quote_age_seconds, liquidity_status, validation_status, calculation_version, recorded_at\n      )`,
+  `        quote_timestamp, quote_age_seconds, liquidity_status, validation_status, calculation_version, recorded_at, bid_qty, ask_qty\n      )`,
   "DB option insert depth columns",
 );
 dbSource = replaceRequired(
   dbSource,
-  `        $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34\n      FROM derived`,
-  `        $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36\n      FROM derived`,
+  `        $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,clock_timestamp()\n      FROM derived`,
+  `        $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,clock_timestamp(),$35,$36\n      FROM derived`,
   "DB option insert depth parameters",
 );
 dbSource = replaceRequired(
@@ -83,6 +83,17 @@ dbSource = replaceRequired(
   `      row.pdh ?? null,row.pdl ?? null,row.quoteTimestamp ?? null,row.quoteAgeSeconds ?? null,row.liquidityStatus ?? null,row.validationStatus ?? null,row.calculationVersion ?? null,\n      row.bidQty ?? null,row.askQty ?? null,\n    ]);`,
   "DB option depth values",
 );
+
+// The bounded writer consumes the same verified depth fields as the single-row writer.
+const batchStart = dbSource.indexOf("export async function dbUpsertOptionSnapshots1m(");
+const batchEnd = dbSource.indexOf("export async function ", batchStart + 1);
+if (batchStart < 0 || batchEnd < 0) throw new Error("Option batch writer missing");
+let batch = dbSource.slice(batchStart, batchEnd);
+batch = replaceRequired(batch, "      bid: row.bid ?? null,", "      bid: row.bid ?? null, bid_qty: row.bidQty ?? null, ask_qty: row.askQty ?? null,", "batch depth values");
+batch = replaceRequired(batch, "        r.calculation_version, clock_timestamp()", "        r.calculation_version, clock_timestamp(), r.bid_qty, r.ask_qty", "batch depth projection");
+batch = replaceRequired(batch, "validation_status, calculation_version, recorded_at\n      )", "validation_status, calculation_version, recorded_at, bid_qty, ask_qty\n      )", "batch depth columns");
+batch = replaceRequired(batch, "calculation_version=EXCLUDED.calculation_version\n", "calculation_version=EXCLUDED.calculation_version,\n        bid_qty=EXCLUDED.bid_qty, ask_qty=EXCLUDED.ask_qty\n", "batch conflict depth update");
+dbSource = dbSource.slice(0, batchStart) + batch + dbSource.slice(batchEnd);
 
 replaySource = replaceRequired(
   replaySource,

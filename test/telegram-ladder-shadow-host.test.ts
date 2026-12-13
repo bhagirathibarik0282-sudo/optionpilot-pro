@@ -50,7 +50,7 @@ test('captured NIFTY archive and participation can pass through the bound shadow
       if(kind==='H1_RECORDER_ERROR')assert.fail(payload.error ?? kind);
     },
     dbUpsertMarketSnapshot1m:async(row:any)=>normalized.market.push({...snake(row),truth_verdict:'TRUE'}),
-    dbUpsertOptionSnapshot1m:async(row:any)=>normalized.options.push({...snake(row),truth_verdict:'TRUE'}),
+    dbUpsertOptionSnapshots1m:async(rows:any[])=>{normalized.options.push(...rows.map(row=>({...snake(row),truth_verdict:'TRUE'})));return {written:rows.length,failed:0};},
     dbUpsertChainState1m:async(row:any)=>normalized.chain.push({...snake(row),truth_verdict:'TRUE'}),
   });
   for(const observation of replay.canonical) {

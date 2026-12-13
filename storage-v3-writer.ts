@@ -1,6 +1,6 @@
 import {
   dbUpsertMarketSnapshot1m,
-  dbUpsertOptionSnapshot1m,
+  dbUpsertOptionSnapshots1m,
   dbUpsertChainState1m,
   type MarketSnapshot1mRow,
   type OptionSnapshot1mRow,
@@ -91,7 +91,7 @@ export async function persistStorageV3Minute(payload: StorageV3MinutePayload): P
 
   try {
     await dbUpsertMarketSnapshot1m(payload.market);
-    for (const row of options) await dbUpsertOptionSnapshot1m(row);
+    const batch = await dbUpsertOptionSnapshots1m(options);
     for (const row of chains) await dbUpsertChainState1m(row);
 
     // Archive only formally-closed 3M/15M/30M/60M blocks.
@@ -99,9 +99,9 @@ export async function persistStorageV3Minute(payload: StorageV3MinutePayload): P
     await persistClosedTimeframesFromMinute(payload.market.symbol, payload.market.minuteBucket);
 
     return {
-      ok: true,
+      ok: batch.failed === 0,
       marketWrites: 1,
-      optionWrites: options.length,
+      optionWrites: batch.written,
       chainWrites: chains.length,
     };
   } catch (err) {

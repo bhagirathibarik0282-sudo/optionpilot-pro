@@ -1,0 +1,12 @@
+name: Wait for CI
+on:
+  pull_request:
+    branches: [production]
+  push:
+    branches: [production]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    uses: ./.github/workflows/cas-closing-memory-ci.yml

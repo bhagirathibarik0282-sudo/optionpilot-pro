@@ -32,6 +32,16 @@ export function casOptionWriterPrecedenceSql(source = readFileSync(new URL('../d
       null, .5, null, null, null, 0, ltp, 120, 80, 130, 70, at, 0, 'LIQUID', status, version,
       ltp == null ? null : version === h1 ? 10 : 100, ltp == null ? null : version === h1 ? 20 : 200]);
   }
+  function batch(rows) {
+    const fn = source.slice(source.indexOf('export async function dbUpsertOptionSnapshots1m('));
+    const sql = fn.match(/await pool\.query\(`([\s\S]*?)`, \[JSON\.stringify\(batch\)\]\)/)?.[1];
+    if (!sql) throw Error('Production batch UPSERT not found');
+    return sql.replaceAll('option_snapshot_1m', 'cas_option_writer_test')
+      .replace('$1::jsonb', "'" + JSON.stringify(rows).replaceAll("'", "''") + "'::jsonb") + ';';
+  }
+  const batchRow = {symbol: 'NIFTY', minute_bucket: minute, expiry: '2026-10-19',
+    strike: 23000, option_type: 'CE', calculation_version: h1, snapshot_id: 'batch',
+    is_candidate: true, is_wall: false, oi: 1250, bid_qty: 11, ask_qty: 22};
   const check = (condition, name) => `DO $$ BEGIN IF (${condition}) IS DISTINCT FROM TRUE THEN RAISE EXCEPTION '${name}'; END IF; END $$;`;
   const coherent = `(SELECT m.snapshot_id = 'h1' AND o.snapshot_id = m.snapshot_id
     AND o.calculation_version = '${h1}' AND o.ltp = 100 AND o.bid = 99 AND o.ask = 101
@@ -61,7 +71,12 @@ export function casOptionWriterPrecedenceSql(source = readFileSync(new URL('../d
     option(storage, 'other-strike', { strike: 23050 }),
     option(storage, 'other-side', { side: 'PE' }),
     check('(SELECT count(*) = 5 FROM cas_option_writer_test)', 'distinct minute or contract suppressed'),
-    'ROLLBACK;',
+    batch([batchRow, {...batchRow, strike: 23050}]),
+    batch([{...batchRow, calculation_version: storage, snapshot_id: 'storage'}]),
+    ...(source.includes('bid_qty BIGINT') ? [check("(SELECT bool_and(bid_qty = 11 AND ask_qty = 22) FROM cas_option_writer_test WHERE snapshot_id = 'batch')", 'batch lost verified depth')] : []),
+    check("(SELECT count(*) = 2 FROM cas_option_writer_test WHERE snapshot_id = 'batch' AND recorded_at IS NOT NULL)", 'batch lost distinct contracts or H1 precedence'),
+    check("(SELECT derived_oi_change = 250 AND derived_oi_change_gap_seconds = 60 FROM cas_option_writer_test WHERE snapshot_id = 'batch' AND strike = 23000)", 'batch lost prior OI'),
+    'ROLLBACK;', 
     "SELECT 'CAS_OPTION_WRITER_6_CHECKS_PASS' AS result;",
   ].join('\n');
 }

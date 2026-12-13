@@ -212,9 +212,11 @@ export async function dbInit(): Promise<void> {
         validation_status TEXT,
         calculation_version TEXT,
         created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        recorded_at TIMESTAMPTZ,
         UNIQUE(symbol, minute_bucket, expiry, strike, option_type)
       );
       ALTER TABLE option_snapshot_1m
+        ADD COLUMN IF NOT EXISTS recorded_at TIMESTAMPTZ,
         ADD COLUMN IF NOT EXISTS derived_oi_change BIGINT,
         ADD COLUMN IF NOT EXISTS derived_oi_change_source TEXT,
         ADD COLUMN IF NOT EXISTS derived_oi_change_gap_seconds INTEGER;
@@ -441,14 +443,15 @@ export async function dbUpsertOptionSnapshot1m(row: OptionSnapshot1mRow): Promis
         is_candidate, is_wall, ltp, bid, ask, spread, volume, oi, oi_change,
         derived_oi_change, derived_oi_change_source, derived_oi_change_gap_seconds,
         iv, delta, gamma, vega, theta, intrinsic, extrinsic, day_high, day_low, pdh, pdl,
-        quote_timestamp, quote_age_seconds, liquidity_status, validation_status, calculation_version
+        quote_timestamp, quote_age_seconds, liquidity_status, validation_status, calculation_version, recorded_at
       )
       SELECT
         $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
         derived.oi_delta,derived.oi_delta_source,derived.oi_delta_gap_seconds,
-        $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34
+        $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,clock_timestamp()
       FROM derived
       ON CONFLICT (symbol, minute_bucket, expiry, strike, option_type) DO UPDATE SET
+        recorded_at=clock_timestamp(),
         snapshot_id=EXCLUDED.snapshot_id, expiry_bucket=EXCLUDED.expiry_bucket, dte=EXCLUDED.dte,
         atm_offset=EXCLUDED.atm_offset, is_candidate=EXCLUDED.is_candidate, is_wall=EXCLUDED.is_wall,
         ltp=EXCLUDED.ltp, bid=EXCLUDED.bid, ask=EXCLUDED.ask, spread=EXCLUDED.spread, volume=EXCLUDED.volume,
@@ -473,6 +476,152 @@ export async function dbUpsertOptionSnapshot1m(row: OptionSnapshot1mRow): Promis
   } catch (err) {
     console.error("[DB] option_snapshot_1m upsert failed:", err instanceof Error ? err.message : err);
   }
+}
+
+/** One short, atomic statement per bounded contract batch on the shared five-client pool. */
+export async function dbUpsertOptionSnapshots1m(rows: OptionSnapshot1mRow[]): Promise<{ written: number; failed: number }> {
+  if (!rows.length) return { written: 0, failed: 0 };
+  const pool = getPool();
+  if (!pool) {
+    console.error("[DB] option snapshot pool unavailable", { failed: rows.length });
+    return { written: 0, failed: rows.length };
+  }
+  let processed = 0;
+  let written = 0;
+  while (processed < rows.length) {
+    const keys = new Set<string>();
+    const minute = rows[processed].minuteBucket;
+    let end = processed;
+    while (end < rows.length && end - processed < 32 && rows[end].minuteBucket === minute) {
+      const row = rows[end];
+      const key = JSON.stringify([row.symbol, row.expiry, row.strike, row.optionType]);
+      if (keys.has(key)) break;
+      keys.add(key);
+      end++;
+    }
+    const batch = rows.slice(processed, end).map(row => ({
+      symbol: row.symbol,
+      minute_bucket: row.minuteBucket,
+      snapshot_id: row.snapshotId ?? null,
+      expiry: row.expiry,
+      expiry_bucket: row.expiryBucket ?? null,
+      dte: row.dte ?? null,
+      strike: row.strike,
+      option_type: row.optionType,
+      atm_offset: row.atmOffset ?? null,
+      is_candidate: row.isCandidate ?? false,
+      is_wall: row.isWall ?? false,
+      ltp: row.ltp ?? null,
+      bid: row.bid ?? null,
+      ask: row.ask ?? null,
+      spread: row.spread ?? null,
+      volume: row.volume ?? null,
+      oi: row.oi ?? null,
+      oi_change: row.oiChange ?? null,
+      iv: row.iv ?? null,
+      delta: row.delta ?? null,
+      gamma: row.gamma ?? null,
+      vega: row.vega ?? null,
+      theta: row.theta ?? null,
+      intrinsic: row.intrinsic ?? null,
+      extrinsic: row.extrinsic ?? null,
+      day_high: row.dayHigh ?? null,
+      day_low: row.dayLow ?? null,
+      pdh: row.pdh ?? null,
+      pdl: row.pdl ?? null,
+      quote_timestamp: row.quoteTimestamp ?? null,
+      quote_age_seconds: row.quoteAgeSeconds ?? null,
+      liquidity_status: row.liquidityStatus ?? null,
+      validation_status: row.validationStatus ?? null,
+      calculation_version: row.calculationVersion ?? null,
+    }));
+    try {
+      const result = await pool.query(`
+      INSERT INTO option_snapshot_1m (
+        symbol, minute_bucket, snapshot_id, expiry, expiry_bucket, dte, strike, option_type, atm_offset,
+        is_candidate, is_wall, ltp, bid, ask, spread, volume, oi, oi_change,
+        derived_oi_change, derived_oi_change_source, derived_oi_change_gap_seconds,
+        iv, delta, gamma, vega, theta, intrinsic, extrinsic, day_high, day_low, pdh, pdl,
+        quote_timestamp, quote_age_seconds, liquidity_status, validation_status, calculation_version, recorded_at
+      )
+      SELECT
+        r.symbol,
+        r.minute_bucket,
+        r.snapshot_id,
+        r.expiry,
+        r.expiry_bucket,
+        r.dte,
+        r.strike,
+        r.option_type,
+        r.atm_offset,
+        r.is_candidate,
+        r.is_wall,
+        r.ltp,
+        r.bid,
+        r.ask,
+        r.spread,
+        r.volume,
+        r.oi,
+        r.oi_change,
+        r.oi - prior.oi,
+        CASE WHEN r.oi IS NOT NULL AND prior.oi IS NOT NULL THEN 'DERIVED_PREVIOUS_PERSISTED_SNAPSHOT' END,
+        CASE WHEN r.oi IS NOT NULL AND prior.oi IS NOT NULL THEN EXTRACT(EPOCH FROM (r.minute_bucket - prior.minute_bucket))::integer END,
+        r.iv,
+        r.delta,
+        r.gamma,
+        r.vega,
+        r.theta,
+        r.intrinsic,
+        r.extrinsic,
+        r.day_high,
+        r.day_low,
+        r.pdh,
+        r.pdl,
+        r.quote_timestamp,
+        r.quote_age_seconds,
+        r.liquidity_status,
+        r.validation_status,
+        r.calculation_version, clock_timestamp()
+      FROM jsonb_populate_recordset(NULL::option_snapshot_1m, $1::jsonb) r
+      LEFT JOIN LATERAL (
+        SELECT history.oi, history.minute_bucket FROM option_snapshot_1m history
+        WHERE history.symbol = r.symbol AND history.expiry = r.expiry
+          AND history.strike = r.strike AND history.option_type = r.option_type
+          AND history.minute_bucket < r.minute_bucket AND history.oi IS NOT NULL
+          AND (history.minute_bucket AT TIME ZONE 'Asia/Kolkata')::date =
+              (r.minute_bucket AT TIME ZONE 'Asia/Kolkata')::date
+        ORDER BY history.minute_bucket DESC LIMIT 1
+      ) prior ON TRUE
+      ORDER BY r.symbol, r.expiry, r.strike, r.option_type
+      ON CONFLICT (symbol, minute_bucket, expiry, strike, option_type) DO UPDATE SET
+        recorded_at=clock_timestamp(),
+        snapshot_id=EXCLUDED.snapshot_id, expiry_bucket=EXCLUDED.expiry_bucket, dte=EXCLUDED.dte,
+        atm_offset=EXCLUDED.atm_offset, is_candidate=EXCLUDED.is_candidate, is_wall=EXCLUDED.is_wall,
+        ltp=EXCLUDED.ltp, bid=EXCLUDED.bid, ask=EXCLUDED.ask, spread=EXCLUDED.spread, volume=EXCLUDED.volume,
+        oi=EXCLUDED.oi, oi_change=EXCLUDED.oi_change,
+        derived_oi_change=EXCLUDED.derived_oi_change,
+        derived_oi_change_source=EXCLUDED.derived_oi_change_source,
+        derived_oi_change_gap_seconds=EXCLUDED.derived_oi_change_gap_seconds,
+        iv=EXCLUDED.iv, delta=EXCLUDED.delta, gamma=EXCLUDED.gamma,
+        vega=EXCLUDED.vega, theta=EXCLUDED.theta, intrinsic=EXCLUDED.intrinsic, extrinsic=EXCLUDED.extrinsic,
+        day_high=EXCLUDED.day_high, day_low=EXCLUDED.day_low, pdh=EXCLUDED.pdh, pdl=EXCLUDED.pdl,
+        quote_timestamp=EXCLUDED.quote_timestamp, quote_age_seconds=EXCLUDED.quote_age_seconds,
+        liquidity_status=EXCLUDED.liquidity_status, validation_status=EXCLUDED.validation_status,
+        calculation_version=EXCLUDED.calculation_version
+      WHERE option_snapshot_1m.calculation_version IS DISTINCT FROM 'H1_RUNTIME_BRIDGE_V1'
+         OR EXCLUDED.calculation_version IS DISTINCT FROM 'STORAGE_V3_PHASE1'
+      `, [JSON.stringify(batch)]);
+      written += result.rowCount ?? 0;
+    } catch (error) {
+      console.error("[DB] option snapshot batch failed", {
+        minute, processed, written, reason: error instanceof Error ? error.message : String(error), failed: batch.length, unattempted: rows.length - end,
+        waiting: pool.waitingCount, idle: pool.idleCount, total: pool.totalCount,
+      });
+      return { written, failed: rows.length - processed };
+    }
+    processed = end;
+  }
+  return { written, failed: 0 };
 }
 
 /**
@@ -506,13 +655,14 @@ export async function dbUpsertOptionSnapshot1mObservationalFill(row: OptionSnaps
         is_candidate, is_wall, ltp, bid, ask, spread, volume, oi, oi_change,
         derived_oi_change, derived_oi_change_source, derived_oi_change_gap_seconds,
         iv, delta, gamma, vega, theta, intrinsic, extrinsic, day_high, day_low, pdh, pdl,
-        quote_timestamp, quote_age_seconds, liquidity_status, validation_status, calculation_version
+        quote_timestamp, quote_age_seconds, liquidity_status, validation_status, calculation_version, recorded_at
       ) SELECT
         $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,
         derived.oi_delta,derived.oi_delta_source,derived.oi_delta_gap_seconds,
-        $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34
+        $19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,clock_timestamp()
       FROM derived
       ON CONFLICT (symbol, minute_bucket, expiry, strike, option_type) DO UPDATE SET
+        recorded_at=clock_timestamp(),
         snapshot_id=COALESCE(option_snapshot_1m.snapshot_id, EXCLUDED.snapshot_id),
         expiry_bucket=COALESCE(option_snapshot_1m.expiry_bucket, EXCLUDED.expiry_bucket),
         dte=COALESCE(option_snapshot_1m.dte, EXCLUDED.dte),

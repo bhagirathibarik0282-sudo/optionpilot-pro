@@ -5,7 +5,7 @@ import {
   dbInsert,
   dbUpsertChainState1m,
   dbUpsertMarketSnapshot1m,
-  dbUpsertOptionSnapshot1m,
+  dbUpsertOptionSnapshots1m,
   type ChainState1mRow,
   type MarketSnapshot1mRow,
   type OptionSnapshot1mRow,
@@ -321,6 +321,7 @@ export async function recordH1Snapshot(request: H1RecordRequest): Promise<void> 
         request.wallKeys,
       );
 
+      const optionRows: OptionSnapshot1mRow[] = [];
       for (const leg of selectedLegs) {
         const side = leg.optionType;
         if (side !== "CE" && side !== "PE") continue;
@@ -364,7 +365,22 @@ export async function recordH1Snapshot(request: H1RecordRequest): Promise<void> 
             legExpiry: leg.expiryDate, strike: leg.strike, ltp: leg.lastPrice }),
           calculationVersion: request.calculationVersion,
         };
-        await dbUpsertOptionSnapshot1m(row);
+        optionRows.push(row);
+      }
+      const batch = await dbUpsertOptionSnapshots1m(optionRows);
+      if (batch.failed > 0) {
+        await dbInsert("H1_RECORDER_ERROR", {
+          symbol: market.symbol,
+          snapshotId: market.snapshotId,
+          minuteBucket: bucket,
+          expiry: expiryDate,
+          truthVerdict: request.truthVerdict,
+          error: "OPTION_BATCH_INCOMPLETE",
+          requested: optionRows.length,
+          written: batch.written,
+          failed: batch.failed,
+          calculationVersion: request.calculationVersion,
+        });
       }
 
       // IndexMetrics currently exposes aggregate PCR/VolumePCR/MaxPain rather than

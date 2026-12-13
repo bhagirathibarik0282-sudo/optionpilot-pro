@@ -33,6 +33,16 @@ class TrinityTests(unittest.TestCase):
     def open(self, **changes):
         return admit(self.state, dict(self.f, **changes), self.sig, quote(self.t), self.t, 1)
 
+    def test_clock_skew_and_receipt_cutoff(self):
+        from trinity import bid_ok
+        for age in (-30, -22, -16, 0, 30):
+            self.assertTrue(bid_ok(dict(quote(self.t-age), received=self.t), self.t))
+        for age in (-31, 31):
+            self.assertFalse(bid_ok(dict(quote(self.t-age), received=self.t), self.t))
+        self.assertFalse(bid_ok(dict(quote(self.t+16), received=self.t+1), self.t))
+        old = dict(quote(self.t+16), received=self.t-2)
+        self.assertEqual(admit(self.state, self.f, self.sig, old, self.t, 1), "QUOTE")
+
     def test_thresholds(self):
         self.assertEqual([s[0] for s in signals(self.f)], [PANIC, MWR])
         for field, val in [('iv_skew', 2.34), ('spot_move_2m', 0), ('cw_wall_oi_chg_5m_pct', -1.499)]:

@@ -69,6 +69,7 @@ class Ledger:
             day = events[-1][1]["date_ist"]
             counts = self.counts.copy() if day == self.day else {}
             latest = self.latest.copy() if day == self.day else {}
+            input_failures = {}
             for kind, event in events:
                 symbol = event.get("symbol")
                 if not symbol:
@@ -76,7 +77,13 @@ class Ledger:
                 key = event.get("decision") if kind == "REJECT" else kind
                 stats = counts[symbol] = counts.get(symbol, Counter()).copy()
                 stats[key] += 1
-                latest[symbol] = key
+                if kind == "DECISION" and event.get("engine") and event.get("decision") == "NO_SIGNAL":
+                    stats["EVALUATED_NO_SIGNAL"] += 1
+                if key in {"MISSING_MARKET_MINUTE", "NO_COMMON_ATM"}:
+                    input_failures[symbol] = key
+                if kind in {"SIGNAL", "DECISION", "REJECT"}:
+                    latest[symbol] = key
+            latest.update(input_failures)
             self.day, self.counts, self.latest = day, counts, latest
 
     def export(self, day, fmt):

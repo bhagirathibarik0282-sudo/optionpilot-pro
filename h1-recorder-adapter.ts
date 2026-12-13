@@ -367,7 +367,21 @@ export async function recordH1Snapshot(request: H1RecordRequest): Promise<void> 
         };
         optionRows.push(row);
       }
-      await dbUpsertOptionSnapshots1m(optionRows);
+      const batch = await dbUpsertOptionSnapshots1m(optionRows);
+      if (batch.failed > 0) {
+        await dbInsert("H1_RECORDER_ERROR", {
+          symbol: market.symbol,
+          snapshotId: market.snapshotId,
+          minuteBucket: bucket,
+          expiry: expiryDate,
+          truthVerdict: request.truthVerdict,
+          error: "OPTION_BATCH_INCOMPLETE",
+          requested: optionRows.length,
+          written: batch.written,
+          failed: batch.failed,
+          calculationVersion: request.calculationVersion,
+        });
+      }
 
       // IndexMetrics currently exposes aggregate PCR/VolumePCR/MaxPain rather than
       // a guaranteed per-expiry version. Persist those only for the explicitly

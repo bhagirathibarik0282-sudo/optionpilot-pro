@@ -30,10 +30,10 @@ test('invalid/missing source and identity cannot qualify',()=>{
  assert.equal(premiumRecordStatus({...leg,verdict:'PARTIAL'}),'DIAGNOSTIC_PARTIAL');
 });
 test('actual H1 writer keeps raw stale leg but changes only its option quality',async()=>{
- const options=[],chains=[],markets=[];
+ const options=[],chains=[],markets=[],errors=[];let partial=false;
  const c=vm.createContext({console,premiumRecordStatus,sourceQuoteAgeSeconds,
-  openingGapPercent:()=>null,dbInsert:async()=>{},dbUpsertMarketSnapshot1m:async r=>markets.push(r),
-  dbUpsertOptionSnapshots1m:async rows=>options.push(...rows),dbUpsertChainState1m:async r=>chains.push(r),
+  openingGapPercent:()=>null,dbInsert:async(kind,payload)=>{if(kind==='H1_RECORDER_ERROR')errors.push(payload);},dbUpsertMarketSnapshot1m:async r=>markets.push(r),
+  dbUpsertOptionSnapshots1m:async rows=>{if(partial)return {written:0,failed:rows.length};options.push(...rows);return {written:rows.length,failed:0};},dbUpsertChainState1m:async r=>chains.push(r),
  });
  vm.runInContext(moduleCode('market-session-calendar.ts'),c);
  vm.runInContext(moduleCode('futures-vwap-acceptance.ts'),c);
@@ -53,6 +53,9 @@ test('actual H1 writer keeps raw stale leg but changes only its option quality',
  assert.ok(row);assert.equal(row.ltp,originalPrice);assert.equal(row.quoteTimestamp,selected.quoteTimestamp);
  assert.equal(row.validationStatus,'DIAGNOSTIC_OTHER_SESSION');assert.ok(chains.length>0);
  assert.equal(markets[0]?.futureVwap,near.ltp);
+ assert.equal(errors.length,0);partial=true;
+ await c.recordH1Snapshot({market,truthVerdict:'TRUE',calculationVersion:'TEST',now:new Date(captured.timestamp)});
+ assert.ok(errors.length>0);assert.ok(errors.every(e=>e.error==='OPTION_BATCH_INCOMPLETE'&&e.failed>0&&e.failed===e.requested&&e.written===0&&e.expiry));
 });
 test('actual live participation capture preserves all stocks/sectors without credentials',()=>{
  const p=participationMinute(raw,at);assert.ok(p);assert.equal(p.rows.length,16);

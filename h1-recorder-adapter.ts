@@ -5,7 +5,7 @@ import {
   dbInsert,
   dbUpsertChainState1m,
   dbUpsertMarketSnapshot1m,
-  dbUpsertOptionSnapshot1m,
+  dbUpsertOptionSnapshots1m,
   type ChainState1mRow,
   type MarketSnapshot1mRow,
   type OptionSnapshot1mRow,
@@ -321,6 +321,7 @@ export async function recordH1Snapshot(request: H1RecordRequest): Promise<void> 
         request.wallKeys,
       );
 
+      const optionRows: OptionSnapshot1mRow[] = [];
       for (const leg of selectedLegs) {
         const side = leg.optionType;
         if (side !== "CE" && side !== "PE") continue;
@@ -364,8 +365,9 @@ export async function recordH1Snapshot(request: H1RecordRequest): Promise<void> 
             legExpiry: leg.expiryDate, strike: leg.strike, ltp: leg.lastPrice }),
           calculationVersion: request.calculationVersion,
         };
-        await dbUpsertOptionSnapshot1m(row);
+        optionRows.push(row);
       }
+      await dbUpsertOptionSnapshots1m(optionRows);
 
       // IndexMetrics currently exposes aggregate PCR/VolumePCR/MaxPain rather than
       // a guaranteed per-expiry version. Persist those only for the explicitly

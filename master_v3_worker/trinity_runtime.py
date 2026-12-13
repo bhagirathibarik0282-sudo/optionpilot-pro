@@ -233,7 +233,7 @@ class Trinity:
                               (to_jsonb(m)->>'recorded_at')::timestamptz, backend_timestamp, snapshot_id
                        FROM market_snapshot_1m m WHERE symbol=%s AND minute_bucket=to_timestamp(%s)
                        AND backend_timestamp <= to_timestamp(%s)
-                       AND COALESCE((to_jsonb(m)->>'recorded_at')::timestamptz, exchange_timestamp) <= to_timestamp(%s)
+                       AND (to_jsonb(m)->>'recorded_at')::timestamptz <= to_timestamp(%s)
                        AND (exchange_timestamp IS NOT NULL
                             OR (exchange_timestamp IS NULL
                                 AND calculation_version='H1_RUNTIME_BRIDGE_V1'
@@ -255,7 +255,7 @@ class Trinity:
                        WHERE symbol=%s AND minute_bucket=to_timestamp(%s) AND snapshot_id=%s
                        AND expiry IN (%s,%s) AND abs(quote_age_seconds)<=30
                        AND quote_timestamp IS NOT NULL
-                       AND COALESCE((to_jsonb(o)->>'recorded_at')::timestamptz, quote_timestamp)
+                       AND (to_jsonb(o)->>'recorded_at')::timestamptz
                            <= to_timestamp(%s) ORDER BY strike,option_type""",
                     (symbol, bar, snapshot_id, current, following, ts))
         cw, nw = {}, {}

@@ -479,23 +479,27 @@ export async function dbUpsertOptionSnapshot1m(row: OptionSnapshot1mRow): Promis
 }
 
 /** One short, atomic statement per bounded contract batch on the shared five-client pool. */
-export async function dbUpsertOptionSnapshots1m(rows: OptionSnapshot1mRow[]): Promise<number> {
-  if (!rows.length) return 0;
+export async function dbUpsertOptionSnapshots1m(rows: OptionSnapshot1mRow[]): Promise<{ written: number; failed: number }> {
+  if (!rows.length) return { written: 0, failed: 0 };
   const pool = getPool();
-  if (!pool) throw new Error("Option snapshot pool unavailable");
-  let committed = 0;
-  while (committed < rows.length) {
+  if (!pool) {
+    console.error("[DB] option snapshot pool unavailable", { failed: rows.length });
+    return { written: 0, failed: rows.length };
+  }
+  let processed = 0;
+  let written = 0;
+  while (processed < rows.length) {
     const keys = new Set<string>();
-    const minute = rows[committed].minuteBucket;
-    let end = committed;
-    while (end < rows.length && end - committed < 32 && rows[end].minuteBucket === minute) {
+    const minute = rows[processed].minuteBucket;
+    let end = processed;
+    while (end < rows.length && end - processed < 32 && rows[end].minuteBucket === minute) {
       const row = rows[end];
       const key = JSON.stringify([row.symbol, row.expiry, row.strike, row.optionType]);
       if (keys.has(key)) break;
       keys.add(key);
       end++;
     }
-    const batch = rows.slice(committed, end).map(row => ({
+    const batch = rows.slice(processed, end).map(row => ({
       symbol: row.symbol,
       minute_bucket: row.minuteBucket,
       snapshot_id: row.snapshotId ?? null,
@@ -532,7 +536,7 @@ export async function dbUpsertOptionSnapshots1m(rows: OptionSnapshot1mRow[]): Pr
       calculation_version: row.calculationVersion ?? null,
     }));
     try {
-      await pool.query(`
+      const result = await pool.query(`
       INSERT INTO option_snapshot_1m (
         symbol, minute_bucket, snapshot_id, expiry, expiry_bucket, dte, strike, option_type, atm_offset,
         is_candidate, is_wall, ltp, bid, ask, spread, volume, oi, oi_change,
@@ -607,16 +611,17 @@ export async function dbUpsertOptionSnapshots1m(rows: OptionSnapshot1mRow[]): Pr
       WHERE option_snapshot_1m.calculation_version IS DISTINCT FROM 'H1_RUNTIME_BRIDGE_V1'
          OR EXCLUDED.calculation_version IS DISTINCT FROM 'STORAGE_V3_PHASE1'
       `, [JSON.stringify(batch)]);
+      written += result.rowCount ?? 0;
     } catch (error) {
       console.error("[DB] option snapshot batch failed", {
-        minute, committed, failed: batch.length, unattempted: rows.length - end,
+        minute, processed, written, reason: error instanceof Error ? error.message : String(error), failed: batch.length, unattempted: rows.length - end,
         waiting: pool.waitingCount, idle: pool.idleCount, total: pool.totalCount,
       });
-      throw error;
+      return { written, failed: rows.length - processed };
     }
-    committed = end;
+    processed = end;
   }
-  return committed;
+  return { written, failed: 0 };
 }
 
 /**

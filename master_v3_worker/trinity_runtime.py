@@ -72,7 +72,11 @@ class Trinity:
             try:
                 if self.ledger is None:
                     ledger = Ledger()
-                    ledger.start()
+                    try:
+                        ledger.start()
+                    except Exception:
+                        ledger.pool.closeall()
+                        raise
                     self.ledger = ledger
                 self.ack_through = None
                 poll_started = time.time()
@@ -190,7 +194,7 @@ class Trinity:
             sym = f["symbol"]
             strike = strike_for(engine, sym, side, f["atm"])
             q = quotes.get((sym, f["expiry"], strike, side))
-            if now < f["feature_minute"] + 60 and (not q or q["ts"] <= f["signal_t"]):
+            if now < f["feature_minute"] + 60 and (not q or min(q["ts"], q.get("received", q["ts"])) <= f["signal_t"]):
                 state.setdefault("pending", []).append((f, sig))
                 continue
             last, broken = feed.get(sym, (None, None))
@@ -229,7 +233,8 @@ class Trinity:
                               (to_jsonb(m)->>'recorded_at')::timestamptz, backend_timestamp, snapshot_id
                        FROM market_snapshot_1m m WHERE symbol=%s AND minute_bucket=to_timestamp(%s)
                        AND backend_timestamp <= to_timestamp(%s)
-                       AND (exchange_timestamp <= to_timestamp(%s)
+                       AND (to_jsonb(m)->>'recorded_at')::timestamptz <= to_timestamp(%s)
+                       AND (exchange_timestamp IS NOT NULL
                             OR (exchange_timestamp IS NULL
                                 AND calculation_version='H1_RUNTIME_BRIDGE_V1'
                                 AND freshness_status='TRUE'
@@ -245,11 +250,13 @@ class Trinity:
         freshness_bound = (exchange or fetch_started).timestamp()
         f.update(spot=spot, vwap=vwap, snapshot_id=snapshot_id, market_quote_t=observed,
                  market_quote_time_source="EXCHANGE" if exchange is not None else "RECORDER_WRITE",
-                 freshness=fresh in (True, "TRUE") and 0 <= ts-freshness_bound <= 30)
-        cur.execute("""SELECT expiry,strike,option_type,bid,ask,oi,iv FROM option_snapshot_1m
+                 freshness=fresh in (True, "TRUE") and abs(ts-freshness_bound) <= 30)
+        cur.execute("""SELECT expiry,strike,option_type,bid,ask,oi,iv FROM option_snapshot_1m o
                        WHERE symbol=%s AND minute_bucket=to_timestamp(%s) AND snapshot_id=%s
                        AND expiry IN (%s,%s) AND abs(quote_age_seconds)<=30
-                       AND quote_timestamp <= to_timestamp(%s) ORDER BY strike,option_type""",
+                       AND quote_timestamp IS NOT NULL
+                       AND (to_jsonb(o)->>'recorded_at')::timestamptz
+                           <= to_timestamp(%s) ORDER BY strike,option_type""",
                     (symbol, bar, snapshot_id, current, following, ts))
         cw, nw = {}, {}
         for exp,k,side,bid,ask,oi,iv in cur.fetchall():
@@ -316,4 +323,9 @@ class Trinity:
     def download(self, day, fmt):
         if not self.ledger:
             return Response(status_code=503)
-        return Response(self.ledger.export(day, fmt), media_type="application/json" if fmt == "json" else "text/csv")
+        if not self.ledger.export_lock.acquire(blocking=False):
+            return Response(status_code=503, headers={"Retry-After": "2"})
+        try:
+            return Response(self.ledger.export(day, fmt), media_type="application/json" if fmt == "json" else "text/csv")
+        finally:
+            self.ledger.export_lock.release()

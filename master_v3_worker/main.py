@@ -135,6 +135,9 @@ class WorkerRuntime:
         self.session_status = "STARTING" if self.shared_session_enabled else "WORKER_LOGIN"
         self.causal_writes = queue.Queue()
         self.causal_feed = None
+        self.broker_retry_at = 0.0
+        self.candle_retries = {}
+        self.oldest_candle_gap = None
         self.archive_day = ""
         self.connected = False
         self.last_tick_ist = "NEVER"
@@ -237,6 +240,9 @@ class WorkerRuntime:
             engine.flush(now.timestamp() - 2)
             gaps = engine.gaps(now.timestamp() - 2)
             missing_pdc = [s for s in CAUSAL_SYMBOLS if not engine.pdc.get(s)]
+        self.oldest_candle_gap = min((end for ends in gaps.values() for end in ends), default=None)
+        if time.monotonic() < self.broker_retry_at:
+            return
         if missing_pdc:
             quotes = kite.ohlc(["NSE:" + s for s in missing_pdc])
             with self.causal_lock:
@@ -253,16 +259,31 @@ class WorkerRuntime:
         for sym, ends in gaps.items():
             if not ends or sym not in tokens:
                 continue
+            delay, retry_at = self.candle_retries.get(sym, (0, 0))
+            if time.monotonic() < retry_at:
+                continue
             start = datetime.fromtimestamp(ends[0] - 300, IST)
             # Cover the full last missing bucket, including single-bucket repairs.
             # Keep the next bucket out even when the endpoint includes its end.
             stop = datetime.fromtimestamp(ends[-1] - 1, IST)
             try:
                 candles = kite.historical_data(tokens[sym], start, stop, "5minute")
-            except Exception:
-                logger.exception("Kite historical candles unavailable for %s", sym)
+            except Exception as exc:
+                delay = min(300, max(60, delay * 2))
+                response = getattr(exc, "response", None)
+                limited = getattr(response, "status_code", None) == 429 or getattr(exc, "code", None) == 429
+                if limited and response is not None:
+                    retry_after = response.headers.get("Retry-After", "")
+                    if retry_after.isdigit():
+                        delay = max(delay, int(retry_after))
+                self.candle_retries[sym] = delay, time.monotonic() + delay
+                logger.warning("Kite candle repair %s failed (%s), retry after %ss", sym, type(exc).__name__, delay)
+                if limited:
+                    self.broker_retry_at = time.monotonic() + delay
+                    break
                 time.sleep(0.36)
                 continue
+            self.candle_retries.pop(sym, None)
             rows = {}
             for candle in candles:
                 dt = candle["date"]
@@ -523,6 +544,41 @@ class WorkerRuntime:
 rt = WorkerRuntime()
 
 
+def trinity_ops_loop() -> None:
+    # Outbound-only credentials. This service never polls the operations bot.
+    token = os.getenv("TRINITY_OPS_BOT_TOKEN")
+    chat = os.getenv("TRINITY_OPS_CHAT_ID")
+    last = {}
+    while True:
+        now = time.monotonic()
+        ledger = rt.trinity.ledger
+        issues = []
+        if rt.trinity.status.startswith("PAPER_PAUSED"):
+            issues.append(rt.trinity.status)
+        clock = datetime.now(IST)
+        in_session = 915 <= clock.hour * 100 + clock.minute <= 1515
+        if ledger and in_session and ledger.day == clock.date().isoformat():
+            issues.extend(f"{symbol} {reason}" for symbol, reason in ledger.latest.items()
+                          if reason in {"MISSING_MARKET_MINUTE", "NO_COMMON_ATM"})
+        if in_session and rt.oldest_candle_gap:
+            issues.append("CAUSAL_CANDLE_GAP")
+        for issue in issues:
+            if now < last.get(issue, 0):
+                continue
+            last[issue] = now + 900
+            logger.warning("TRINITY PAPER operations: %s", issue)
+            if token and chat:
+                try:
+                    result = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                                           json={"chat_id": chat, "text": f"TRINITY PAPER operations: {issue}"},
+                                           timeout=5)
+                    if not result.ok:
+                        logger.warning("TRINITY operations delivery HTTP %s", result.status_code)
+                except requests.RequestException:
+                    logger.warning("TRINITY operations delivery unavailable")
+        time.sleep(60)
+
+
 def telegram_poll_loop() -> None:
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         logger.warning("Telegram polling disabled: token configured=%s chat ID configured=%s",
@@ -655,6 +711,7 @@ def on_startup() -> None:
             f"Tap to connect Kite: {kite_login_url()}"
         )
     if rt.trinity:
+        threading.Thread(target=trinity_ops_loop, daemon=True).start()
         threading.Thread(target=rt.trinity.run, args=(rt,), daemon=True).start()
     threading.Thread(target=rt.minute_loop, daemon=True).start()
     threading.Thread(target=telegram_poll_loop, daemon=True).start()
@@ -668,7 +725,12 @@ def flush_causal_writes() -> None:
 
 @app.get("/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "version": "v2_FINAL", "mode": EXECUTION_MODE, "connected": rt.connected, "last_tick_ist": rt.last_tick_ist,
+    ledger = rt.trinity.ledger if rt.trinity else None
+    return {"trinity_session_counts_since_start": ledger.counts if ledger else {},
+            "trinity_count_date": ledger.day if ledger else None,
+            "oldest_missing_candle_end": rt.oldest_candle_gap,
+            "trinity_ops_configured": bool(os.getenv("TRINITY_OPS_BOT_TOKEN") and os.getenv("TRINITY_OPS_CHAT_ID")),
+            "ok": True, "version": "v2_FINAL", "mode": EXECUTION_MODE, "connected": rt.connected, "last_tick_ist": rt.last_tick_ist,
             "session_status": rt.session_status, "trinity": rt.trinity.status if rt.trinity else "OFF"}
 
 

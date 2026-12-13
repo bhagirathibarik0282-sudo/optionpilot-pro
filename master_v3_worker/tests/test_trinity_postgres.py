@@ -56,19 +56,32 @@ class LedgerTest(unittest.TestCase):
                 cur.execute("""CREATE TEMP TABLE option_snapshot_1m (
                     symbol text,minute_bucket timestamptz,snapshot_id text,expiry date,strike int,
                     option_type text,bid float,ask float,oi int,iv float,
-                    quote_age_seconds int,quote_timestamp timestamptz)""")
+                    quote_age_seconds int,quote_timestamp timestamptz,recorded_at timestamptz)""")
                 for i in range(2):
                     ts=end+60*i
                     cur.execute("""INSERT INTO market_snapshot_1m VALUES
                         ('NIFTY',to_timestamp(%s),to_timestamp(%s),to_timestamp(%s),
                          23001,23000,'TRUE','snapshot','H1_RUNTIME_BRIDGE_V1',to_timestamp(%s))""",
-                        (ts-60, ts-5 if i == 0 else None, ts-4, ts-2))
+                        (ts-60, ts+16 if i == 0 else None, ts-4, ts-2))
                     for exp,k,side in [(current,23000,'CE'),(current,23000,'PE'),
                                        (following,23000+50*i,'CE'),(following,23000,'PE')]:
                         cur.execute("""INSERT INTO option_snapshot_1m VALUES
                             ('NIFTY',to_timestamp(%s),'snapshot',%s,%s,%s,
-                             99.9,100,50,13,0,to_timestamp(%s))""",(ts-60,exp,k,side,ts-5))
+                             99.9,100,50,13,-22,to_timestamp(%s),to_timestamp(%s))""",(ts-60,exp,k,side,ts+20,ts-2))
                     f=dict(date_ist=day.isoformat(),symbol='NIFTY',signal_t=ts)
+                    if i == 0:
+                        # An exchange timestamp alone is not receipt proof.
+                        cur.execute("UPDATE market_snapshot_1m SET recorded_at=NULL")
+                        rejected = []
+                        runner.evaluate(cur,initial(),rejected,{}, {},item,f.copy(),ts+0.1,{})
+                        self.assertEqual(rejected[0][1]["decision"], "MISSING_MARKET_MINUTE")
+                        cur.execute("UPDATE market_snapshot_1m SET recorded_at=to_timestamp(%s)", (ts-2,))
+                        # Even a plausible exchange timestamp cannot substitute for option receipt.
+                        cur.execute("UPDATE option_snapshot_1m SET recorded_at=NULL, quote_timestamp=to_timestamp(%s)", (ts-5,))
+                        rejected = []
+                        runner.evaluate(cur,initial(),rejected,{}, {},item,f.copy(),ts+0.1,{})
+                        self.assertEqual(rejected[0][1]["decision"], "NO_COMMON_ATM")
+                        cur.execute("UPDATE option_snapshot_1m SET recorded_at=to_timestamp(%s), quote_timestamp=to_timestamp(%s)", (ts-2, ts+20))
                     if i == 1:
                         cur.execute("UPDATE market_snapshot_1m SET recorded_at=to_timestamp(%s) "
                                     "WHERE minute_bucket=to_timestamp(%s)", (ts+1, ts-60))

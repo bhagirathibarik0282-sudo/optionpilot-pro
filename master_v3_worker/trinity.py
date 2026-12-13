@@ -85,7 +85,7 @@ def rollover(s, ts):
 
 
 def bid_ok(q, now):
-    return bool(q and finite(q.get("ts")) and 0 <= now - q["ts"] <= 30
+    return bool(q and finite(q.get("ts")) and abs(now - q["ts"]) <= 30
                 and q.get("received", q["ts"]) <= now and finite(q.get("bid")) and q["bid"] > 0)
 
 
@@ -105,7 +105,7 @@ def admit(s, f, signal, q, now, gap):
         return "PAUSED"
     if local(now).date() != local(f["signal_t"]).date() or hm(now) >= 1515:
         return "SESSION"
-    if not f["signal_t"] < now or not quote_ok(q, now) or q["ts"] <= f["signal_t"]:
+    if not f["signal_t"] < now or not quote_ok(q, now) or min(q["ts"], q.get("received", q["ts"])) <= f["signal_t"]:
         return "QUOTE"
     if f.get("freshness") is not True or not finite(gap) or not 0 <= gap <= 180:
         return "FEED"

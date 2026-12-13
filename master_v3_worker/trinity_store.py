@@ -1,4 +1,5 @@
 """Atomic PAPER ledger. A commit contains its decision log and recoverable portfolio."""
+from collections import Counter
 import csv
 import io
 import json
@@ -7,6 +8,7 @@ import threading
 from contextlib import contextmanager
 
 import psycopg2
+from psycopg2.pool import ThreadedConnectionPool
 from psycopg2.extras import Json
 from trinity import initial
 
@@ -17,22 +19,23 @@ FIELDS = ("date_ist engine leg symbol side strike signal_ist entry_ist exit_ist 
 
 class Ledger:
     def __init__(self):
-        self.sessions = threading.local()
-        self.url = os.getenv("TRINITY_DATABASE_URL") or os.environ["DATABASE_URL"]
+        url = os.getenv("TRINITY_DATABASE_URL") or os.environ["DATABASE_URL"]
+        self.pool = ThreadedConnectionPool(1, 2, url, connect_timeout=3,
+                                          options="-c statement_timeout=3000")
+        self.export_lock = threading.Lock()
+        self.day = None
+        self.counts = {}
+        self.latest = {}
 
     @contextmanager
     def connection(self):
-        conn = getattr(self.sessions, "conn", None)
-        if conn is None or conn.closed:
-            conn = psycopg2.connect(self.url, connect_timeout=3, options="-c statement_timeout=3000")
-            self.sessions.conn = conn
+        conn = self.pool.getconn()
         try:
             with conn:
                 with conn.cursor() as cur:
                     yield cur
-        except psycopg2.Error:
-            conn.close()
-            raise
+        finally:
+            self.pool.putconn(conn, close=bool(conn.closed))
 
     def start(self):
         with self.connection() as cur:
@@ -60,6 +63,21 @@ class Ledger:
             for kind, event in events:
                 cur.execute("INSERT INTO trinity_events(day,kind,payload) VALUES(%s,%s,%s)",
                             (event["date_ist"], kind, Json(event)))
+
+        # Publish only after PostgreSQL commits. These counters cover this process lifetime.
+        if events:
+            day = events[-1][1]["date_ist"]
+            counts = self.counts.copy() if day == self.day else {}
+            latest = self.latest.copy() if day == self.day else {}
+            for kind, event in events:
+                symbol = event.get("symbol")
+                if not symbol:
+                    continue
+                key = event.get("decision") if kind == "REJECT" else kind
+                stats = counts[symbol] = counts.get(symbol, Counter()).copy()
+                stats[key] += 1
+                latest[symbol] = key
+            self.day, self.counts, self.latest = day, counts, latest
 
     def export(self, day, fmt):
         with self.connection() as cur:

@@ -1,5 +1,6 @@
 name: TRINITY PAPER
 on:
+  workflow_call:
   pull_request:
     paths:
       - 'master_v3_worker/**'

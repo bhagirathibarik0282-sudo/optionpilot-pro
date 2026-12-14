@@ -42,9 +42,8 @@ class Trinity:
         stamp = tick.get("exchange_timestamp")
         if not isinstance(stamp, datetime):
             return
-        if stamp.tzinfo is None:
-            from config import IST
-            stamp = stamp.replace(tzinfo=IST)
+        # KiteTicker decodes the wire epoch with datetime.fromtimestamp().
+        # For its naive host-local result, timestamp() recovers that same epoch.
         depth = tick.get("depth") or {}
         buys, sells = depth.get("buy") or [], depth.get("sell") or []
         if not buys:
@@ -291,7 +290,13 @@ class Trinity:
         book = [(k[2], q) for k, q in quotes.items()
                 if k[:2] == (symbol, expiry) and k[3] == side and quote_ok(q, now)]
         if not book:
-            events.append(("REJECT", dict(f, engine=MASTER, decision="EMPTY_BOOK")))
+            matching = [q for k, q in quotes.items() if k[:2] == (symbol, expiry) and k[3] == side]
+            closest = min((now - q["ts"] for q in matching), key=abs, default=None)
+            events.append(("REJECT", dict(f, engine=MASTER, decision="EMPTY_BOOK",
+                                          matching_cached_quotes=len(matching),
+                                          closest_signed_age_seconds=closest,
+                                          fresh_received_quotes=sum(abs(now-q["ts"]) <= 30 and
+                                                                    q.get("received", q["ts"]) <= now for q in matching))))
             return
         atm, _ = min(book, key=lambda row: abs(row[0]-spot))
         wall, wq = max(book, key=lambda row: row[1].get("oi") or 0)

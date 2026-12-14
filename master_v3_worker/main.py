@@ -557,6 +557,10 @@ def trinity_ops_loop() -> None:
             issues.append(rt.trinity.status)
         clock = datetime.now(IST)
         in_session = 915 <= clock.hour * 100 + clock.minute <= 1515
+        if clock.weekday() < 5 and 918 <= clock.hour * 100 + clock.minute <= 1502:
+            minute = ledger.last_decision_minute if ledger else None
+            if minute is None or clock.timestamp() - minute > 120:
+                issues.append("DECISION_HEARTBEAT_STALE")
         if ledger and in_session and ledger.day == clock.date().isoformat():
             issues.extend(f"{symbol} {reason}" for symbol, reason in ledger.latest.items()
                           if reason in {"MISSING_MARKET_MINUTE", "NO_COMMON_ATM"})
@@ -727,6 +731,7 @@ def flush_causal_writes() -> None:
 def health() -> dict[str, Any]:
     ledger = rt.trinity.ledger if rt.trinity else None
     return {"trinity_session_counts_since_start": ledger.counts if ledger else {},
+            "trinity_last_committed_minute": ledger.last_decision_minute if ledger else None,
             "trinity_count_date": ledger.day if ledger else None,
             "oldest_missing_candle_end": rt.oldest_candle_gap,
             "trinity_ops_configured": bool(os.getenv("TRINITY_OPS_BOT_TOKEN") and os.getenv("TRINITY_OPS_CHAT_ID")),

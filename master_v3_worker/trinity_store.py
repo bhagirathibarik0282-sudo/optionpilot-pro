@@ -26,6 +26,7 @@ class Ledger:
         self.day = None
         self.counts = {}
         self.latest = {}
+        self.last_decision_minute = None
 
     @contextmanager
     def connection(self):
@@ -65,6 +66,8 @@ class Ledger:
                             (event["date_ist"], kind, Json(event)))
 
         # Publish only after PostgreSQL commits. These counters cover this process lifetime.
+        if state.get("evaluated") is not None:
+            self.last_decision_minute = state["evaluated"]
         if events:
             day = events[-1][1]["date_ist"]
             counts = self.counts.copy() if day == self.day else {}

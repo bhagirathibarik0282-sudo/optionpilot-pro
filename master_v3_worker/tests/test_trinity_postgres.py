@@ -102,3 +102,64 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual((position['engine'],position['lot_size']),('MWR_ATM',65))
         self.assertTrue(position['nw_bull_shift'])
         self.assertEqual(position['latency_ms'],900)
+
+    def test_restart_with_open_risk_and_deadline(self):
+        import uuid
+        import psycopg2
+        from psycopg2 import sql
+        from unittest.mock import patch
+        from trinity import PANIC, MWR, admit, mark, rollover
+        from trinity_store import Ledger
+        from test_trinity_paper import stamp, quote
+
+        url = os.environ["TRINITY_TEST_DATABASE_URL"]
+        schema = sql.Identifier("restart_" + uuid.uuid4().hex)
+        admin = psycopg2.connect(url)
+        admin.autocommit = True
+        self.addCleanup(admin.close)
+        cursor = admin.cursor()
+        self.addCleanup(cursor.close)
+        cursor.execute(sql.SQL("CREATE SCHEMA {}").format(schema))
+        self.addCleanup(cursor.execute, sql.SQL("DROP SCHEMA {} CASCADE").format(schema))
+
+        def boot():
+            with patch.dict(os.environ, TRINITY_DATABASE_URL=url):
+                ledger = Ledger()
+            self.addCleanup(lambda: None if ledger.pool.closed else ledger.pool.closeall())
+            with ledger.connection() as cur:
+                cur.execute(sql.SQL("SET search_path TO {}").format(schema))
+                cur.execute("CREATE TEMP TABLE market_snapshot_1m(minute_bucket timestamptz, freshness_status text, vwap float)")
+            ledger.start()
+            return ledger
+
+        ledger = boot()
+        start, deadline = stamp(clock="10:00"), stamp(clock="15:15")
+        f = dict(symbol="NIFTY", signal_t=start-1, expiry="2026-12-15", dte=4,
+                 lot_size=65, freshness=True, atm=23000)
+        a, m = (PANIC, PANIC, "CE"), (MWR, "H2A_MAX1_AM", "CE")
+        with ledger.transaction() as (_, state, events):
+            rollover(state, start)
+            for sig in (a, m):
+                self.assertEqual(admit(state, f, sig, quote(start), start, 1), "OPEN")
+        ledger.pool.closeall()
+        restored = boot()
+        with restored.transaction() as (_, state, events):
+            self.assertEqual(len(state["positions"]), 2)
+            for sig, expected in ((a, "COOLDOWN"), (m, "MORNING_LIMIT")):
+                self.assertEqual(admit(state, dict(f, atm=23100), sig, quote(start+1), start+1, 1), expected)
+            closed, absent = mark(state, {}, deadline)
+            self.assertFalse(closed)
+            self.assertEqual(len(absent), 2)
+            # A late bid exposes the real late exit and triggers the daily breaker.
+            quotes = {("NIFTY", f["expiry"], k, "CE"): quote(deadline+1, 60, 60) for k in (22950,23000)}
+            closed, _ = mark(state, quotes, deadline+1)
+            self.assertEqual(len(closed), 2)
+            self.assertTrue(state["day_stop"])
+            events.extend(("EXIT", row) for row in closed)
+        restored.pool.closeall()
+        final = boot()
+        with final.transaction() as (_, state, events):
+            self.assertTrue(state["day_stop"])
+            self.assertFalse(state["positions"])
+            self.assertEqual(mark(state, {}, deadline+2)[0], [])
+        self.assertEqual(len(json.loads(final.export("2026-12-11", "json"))), 2)

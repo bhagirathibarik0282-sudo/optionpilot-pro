@@ -5,7 +5,8 @@ import { BnfMarketReferenceCache, installBnfShadowTradingFeed } from './market_c
 const instant=Date.parse('2026-11-18T04:30:01Z'), iso=ms=>new Date(ms).toISOString();
 const entries=[{instrumentToken:1,symbol:'BANKNIFTY',role:'SPOT',instrumentLabel:'BANKNIFTY SPOT'},
  {instrumentToken:2,symbol:'BANKNIFTY',role:'FUTURE',instrumentLabel:'BANKNIFTY_TEST_NEAR',expiry:'2026-11-24'},
- {instrumentToken:3,symbol:'BANKNIFTY',role:'FUTURE',instrumentLabel:'BANKNIFTY_TEST_FAR',expiry:'2026-12-29'}];
+ {instrumentToken:3,symbol:'BANKNIFTY',role:'FUTURE',instrumentLabel:'BANKNIFTY_TEST_FAR',expiry:'2026-12-29'},
+ {instrumentToken:4,symbol:'INDIAVIX',role:'INDIA_VIX',instrumentLabel:'INDIA VIX'}];
 function spot(ms=instant){return {mode:'full',isIndex:true,instrumentToken:1,lastPrice:62100,exchangeTimestamp:iso(ms)};}
 function future(ms=instant){return {mode:'full',isIndex:false,instrumentToken:2,lastPrice:63000,averageTradePrice:62000,exchangeTimestamp:iso(ms)};}
 function fixture(){let clock=instant,online=true;const cache=new BnfMarketReferenceCache(entries,'2026-11-18',()=>online,()=>clock);
@@ -25,7 +26,8 @@ test('host binding updates reference before emitting option JSONL in same batch'
  registerObserver:fn=>{observer=fn;return()=>{observer=null;detached++;};},contractFor:token=>token===101?{instrument_token:101,tradingsymbol:'BANKNIFTY_TEST_CE'}:null});
  const levels=price=>Array.from({length:5},(_,i)=>({price:price+i*.05,quantity:30,orders:1}));
  const option={mode:'full',isIndex:false,instrumentToken:101,lastPrice:200,exchangeTimestamp:iso(instant),marketDepth:{buy:levels(199).reverse(),sell:levels(200)}};
- observer([option,future(),spot()],iso(instant));assert.equal(lines.length,1);const event=JSON.parse(lines[0]);assert.equal(event.market_context.vwap,62000);assert.equal(event.market_context.vwap_basis,'NEAR_FUTURES_AVERAGE_PRICE');assert.equal(binding.status().extraBrokerConnections,0);binding.stop();assert.equal(detached,1);assert.equal(writer.writableEnded,false);
+ observer([option,future(),spot(),{...spot(instant+1000),instrumentToken:4,lastPrice:17}],iso(instant));assert.equal(lines.length,1);const event=JSON.parse(lines[0]);assert.deepEqual(event.market_context.india_vix,{price:17,observed_at:iso(instant+1000),received_at:iso(instant)});
+ assert.equal(event.market_context.vwap,62000);assert.equal(event.market_context.vwap_basis,'NEAR_FUTURES_AVERAGE_PRICE');assert.equal(binding.status().extraBrokerConnections,0);binding.stop();assert.equal(detached,1);assert.equal(writer.writableEnded,false);
 });
 test('disabled binding does not inspect master, register or write',()=>{let registered=0;const writer=new Writable({write(){throw Error('must not write');}});const binding=installBnfShadowTradingFeed({enabled:false,writer,entries:[],masterDate:'',connected:()=>false,registerObserver:()=>{registered++;return()=>{};},contractFor:()=>null});assert.equal(registered,0);assert.equal(binding.identity(),null);binding.stop();});
 
@@ -36,3 +38,4 @@ test('reference callback failure stays contained and latches output off',()=>{
  assert.doesNotThrow(()=>observer([spot(),future()],iso(instant)));
  assert.equal(binding.status().referenceFault,'REFERENCE_CALLBACK_FAILED');assert.equal(binding.status().accepted,0);binding.stop();
 });
+

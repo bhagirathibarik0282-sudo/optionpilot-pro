@@ -17,7 +17,7 @@ from .replay_capture import ReplayCapture,make_capture,clean_input
 from .replay_verify import replay_capture_file
 from .store import TradeStore
 from .test_bnf_shadow import NOW,C,sig
-from .test_live_signal_source import event_at,P,BASE
+from .test_live_signal_source import event_at,P,BASE,PREOPEN,opening_events
 from .test_snapshot_source import CSV
 
 REFERENCE={'spotToken':1,'nearFutureToken':2,'nearFutureLabel':'BANKNIFTY_TEST_FUT',
@@ -38,14 +38,14 @@ class CaptureTests(unittest.TestCase):
         store=TradeStore(sqlite3.connect(self.root/'journal.sqlite'),'PRIVATE_ACCOUNT',postgres=False)
         store.migrate();store.acquire()
         recorder=ReplayCapture(self.cfg,self.master,self.root/'capture',**(capture_options or {}))
-        recorder.startup_now=BASE;store.replay_recorder=recorder
-        engine=OrderStateMachine(self.cfg,store,startup_now=BASE)
+        recorder.startup_now=PREOPEN;store.replay_recorder=recorder
+        engine=OrderStateMachine(self.cfg,store,startup_now=PREOPEN)
         bridge=OptionPilotLiveBridge(engine,self.master,require_iv_evidence=True,derive_live_signals=True)
         def send(event):
             now=timestamp(event['receive_ts'])
             with engine.lock:
                 recorder.operation('INPUT',now,event);bridge.consume(event,now)
-        for event in [packet(C,BASE,iv=20),packet(P,BASE,premium=600,oi=1100),
+        for event in opening_events(packet) + [packet(C,BASE,iv=20),packet(P,BASE,premium=600,oi=1100),
                       packet(C,NOW,iv=21),packet(P,NOW,premium=580,oi=1000)]:send(event)
         self.assertIsNotNone(engine.active)
         entry=engine.active['limit_price']
@@ -150,3 +150,4 @@ class CaptureTests(unittest.TestCase):
         self.assertTrue(result['ok']);self.assertTrue(result['sourceDecisionCountsMatch'])
 
 if __name__=='__main__':unittest.main()
+

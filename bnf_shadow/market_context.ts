@@ -16,6 +16,8 @@ type Observation = { value: number; exchange: number; received: number };
 export class BnfMarketReferenceCache {
   private spot: Observation | null = null;
   private future: Observation | null = null;
+  private vix: Observation | null = null;
+  private vixToken: number | null;
   private spotEntry: KiteImmediateTokenEntry;
   private futureEntry: KiteImmediateTokenEntry;
   private masterDate: string;
@@ -26,6 +28,8 @@ export class BnfMarketReferenceCache {
     this.now = now; this.connected = connected; this.masterDate = masterDate;
     if (masterDate !== istDate(now())) throw Error('CURRENT_MASTER_DATE_REQUIRED');
     const bnf = entries.filter(e => e.symbol === 'BANKNIFTY');
+    const vix = entries.filter(e => e.role === 'INDIA_VIX');
+    this.vixToken = vix.length === 1 ? vix[0].instrumentToken : null;
     const spots = bnf.filter(e => e.role === 'SPOT');
     const futures = bnf.filter(e => e.role === 'FUTURE');
     if (spots.length !== 1 || !futures.length || futures.some(e =>
@@ -41,7 +45,7 @@ export class BnfMarketReferenceCache {
     if (this.spotEntry.instrumentToken === this.futureEntry.instrumentToken) throw Error('REFERENCE_TOKEN_COLLISION');
   }
 
-  clear() { this.spot = null; this.future = null; }
+  clear() { this.spot = null; this.future = null; this.vix = null; }
 
   ingest(ticks: KiteDecodedPacket[], receivedAt: string) {
     const now = this.now(), received = time(receivedAt);
@@ -49,17 +53,22 @@ export class BnfMarketReferenceCache {
     if (!Number.isFinite(received) || received > now || now - received > 5000) return;
     for (const packet of ticks) {
       const role = packet.instrumentToken === this.spotEntry.instrumentToken ? 'SPOT' :
-        packet.instrumentToken === this.futureEntry.instrumentToken ? 'FUTURE' : null;
+        packet.instrumentToken === this.futureEntry.instrumentToken ? 'FUTURE' :
+        packet.instrumentToken === this.vixToken ? 'VIX' : null;
       if (!role) continue;
       const exchange = time(packet.exchangeTimestamp);
-      const previous = role === 'SPOT' ? this.spot : this.future;
+      const previous = role === 'SPOT' ? this.spot : role === 'FUTURE' ? this.future : this.vix;
       if (previous && Number.isFinite(exchange) && exchange <= previous.exchange) continue;
-      const value = role === 'SPOT' ? packet.lastPrice : packet.averageTradePrice;
-      const valid = packet.mode === 'full' && packet.isIndex === (role === 'SPOT') && positive(value) &&
-        Number.isFinite(exchange) && exchange <= received && now - exchange <= 5000 && istDate(exchange) === this.masterDate;
+      const value = role === 'FUTURE' ? packet.averageTradePrice : packet.lastPrice;
+      const sourceClockOk = role === 'VIX' ? Math.abs(now - exchange) <= 30000
+        : exchange <= received && now - exchange <= 5000;
+      const valid = packet.mode === 'full' && packet.isIndex === (role !== 'FUTURE') && positive(value) &&
+        Number.isFinite(exchange) && sourceClockOk && istDate(exchange) === this.masterDate;
       // A new invalid reference revokes its old value. Never substitute futures LTP.
       const observation = valid ? { value: value as number, exchange, received } : null;
-      if (role === 'SPOT') this.spot = observation; else this.future = observation;
+      if (role === 'SPOT') this.spot = observation;
+      else if (role === 'FUTURE') this.future = observation;
+      else this.vix = observation;
     }
   }
 
@@ -70,7 +79,11 @@ export class BnfMarketReferenceCache {
       now < o.exchange || now < o.received || now - o.exchange > 5000 || now - o.received > 5000)) return null;
     return { symbol: 'BANKNIFTY' as const, spot_ltp: this.spot.value, vwap: this.future.value,
       spot_ts: new Date(this.spot.exchange).toISOString(), vwap_ts: new Date(this.future.exchange).toISOString(),
-      vwap_basis: BASIS, comparison_policy: POLICY, reference_identity: this.identity() };
+      vwap_basis: BASIS, comparison_policy: POLICY, reference_identity: this.identity(),
+      ...(this.vix && Math.abs(now - this.vix.exchange) <= 30000 &&
+        now >= this.vix.received && now - this.vix.received <= 30000
+        ? { india_vix: { price: this.vix.value, observed_at: new Date(this.vix.exchange).toISOString(),
+                        received_at: new Date(this.vix.received).toISOString() } } : {}) };
   }
 
   identity() { return { spotToken: this.spotEntry.instrumentToken, nearFutureToken: this.futureEntry.instrumentToken,
@@ -101,3 +114,4 @@ export function installBnfShadowTradingFeed(config: {
   return { status: () => ({ ...relay.status(), referenceFault }), identity: () => cache?.identity() ?? null,
     stop: () => { relay.stop(); cache?.clear(); } };
 }
+

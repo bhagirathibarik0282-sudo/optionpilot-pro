@@ -43,6 +43,36 @@ class TrinityTests(unittest.TestCase):
         old = dict(quote(self.t+16), received=self.t-2)
         self.assertEqual(admit(self.state, self.f, self.sig, old, self.t, 1), "QUOTE")
 
+    @unittest.skipUnless(hasattr(__import__("time"), "tzset"), "requires process TZ support")
+    def test_kite_naive_exchange_clock_matches_process_timezone(self):
+        import time
+        from trinity import quote_ok
+        from trinity_runtime import Trinity
+
+        original_tz = os.environ.get("TZ")
+        meta = dict(symbol="SENSEX", expiry="2026-12-17", strike=84400, side="CE")
+        try:
+            for zone in ("UTC", "Asia/Kolkata"):
+                os.environ["TZ"] = zone
+                time.tzset()
+                for age in (-31, -30, 0, 30, 31):
+                    for tz in (None, IST):
+                        with self.subTest(zone=zone, age=age, tz=tz):
+                            worker = Trinity()
+                            tick = dict(exchange_timestamp=datetime.fromtimestamp(self.t-age, tz),
+                                        depth=dict(buy=[dict(price=100)], sell=[dict(price=101)]),
+                                        last_price=100)
+                            worker.quote(meta, tick, self.t)
+                            received = next(iter(worker.quotes.values()))
+                            self.assertEqual(received["ts"], self.t-age)
+                            self.assertEqual(quote_ok(received, self.t), abs(age) <= 30)
+        finally:
+            if original_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = original_tz
+            time.tzset()
+
     def test_thresholds(self):
         self.assertEqual([s[0] for s in signals(self.f)], [PANIC, MWR])
         for field, val in [('iv_skew', 2.34), ('spot_move_2m', 0), ('cw_wall_oi_chg_5m_pct', -1.499)]:
@@ -57,10 +87,21 @@ class TrinityTests(unittest.TestCase):
         self.assertEqual(strike_for(PANIC, "NIFTY", "CE", 23000), 22950)
         self.assertEqual(strike_for(MASTER, "SENSEX", "CE", 75000), 74900)
         self.assertEqual(strike_for(MWR, "NIFTY", "CE", 23000), 23000)
-        day = date(2026, 12, 11)
-        rows = [dict(expiry=day+timedelta(days=n), name="NIFTY", instrument_type="CE")
-                for n in (7, 0, 14)]
-        self.assertEqual(contracts(rows, "NIFTY", day), [day, day+timedelta(days=7)])
+
+    def test_contracts_select_cw_and_distinct_nw(self):
+        day = date(2026, 12, 15)
+        for symbol, available, expected in (
+            ("NIFTY", (14, 0, 7), (7, 14)),
+            ("NIFTY", (0, 8, 14), ()),
+            ("SENSEX", (2, 9, 15), ()),
+            ("SENSEX", (2, 8, 15), (8, 15)),
+            ("SENSEX", (2, 8, 16), (8,)),
+        ):
+            with self.subTest(symbol=symbol, available=available):
+                rows = [dict(expiry=day + timedelta(days=dte), name=symbol, instrument_type="CE")
+                        for dte in available]
+                self.assertEqual([(expiry - day).days for expiry in contracts(rows, symbol, day)],
+                                 list(expected))
 
     def test_morning_limit(self):
         sig = (MWR, "H2A_MAX1_AM", "CE")

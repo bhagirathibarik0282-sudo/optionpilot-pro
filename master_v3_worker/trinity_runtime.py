@@ -42,14 +42,14 @@ class Trinity:
         stamp = tick.get("exchange_timestamp")
         if not isinstance(stamp, datetime):
             return
-        if stamp.tzinfo is None:
-            from config import IST
-            stamp = stamp.replace(tzinfo=IST)
+        # KiteTicker decodes the exchange epoch with datetime.fromtimestamp().
+        # A naive value therefore represents the process's local time.
+        exchange_epoch = stamp.timestamp()
         depth = tick.get("depth") or {}
         buys, sells = depth.get("buy") or [], depth.get("sell") or []
         if not buys:
             return
-        q = dict(ts=stamp.timestamp(), bid=buys[0]["price"], ask=sells[0]["price"] if sells else None,
+        q = dict(ts=exchange_epoch, bid=buys[0]["price"], ask=sells[0]["price"] if sells else None,
                  ltp=tick.get("last_price"), oi=tick.get("oi"), received=now)
         key = (symbol, meta["expiry"], meta["strike"], meta["side"])
         with self.lock:
@@ -171,7 +171,8 @@ class Trinity:
             for symbol in COST:
                 item = catalog.get(symbol)
                 f = dict(date_ist=state["day"], symbol=symbol, signal_t=minute,
-                         signal_ist=local(minute).isoformat(), freshness=False)
+                         signal_ist=local(minute).isoformat(), freshness=False,
+                         freshness_checked=False)
                 if item:
                     self.evaluate(cur, state, events, quotes, causal, item, f, now, spots)
                 else:
@@ -250,7 +251,9 @@ class Trinity:
         freshness_bound = (exchange or fetch_started).timestamp()
         f.update(spot=spot, vwap=vwap, snapshot_id=snapshot_id, market_quote_t=observed,
                  market_quote_time_source="EXCHANGE" if exchange is not None else "RECORDER_WRITE",
-                 freshness=fresh in (True, "TRUE") and abs(ts-freshness_bound) <= 30)
+                 market_quote_age_seconds=ts-freshness_bound,
+                 freshness=fresh in (True, "TRUE") and abs(ts-freshness_bound) <= 30,
+                 freshness_checked=True)
         cur.execute("""SELECT expiry,strike,option_type,bid,ask,oi,iv FROM option_snapshot_1m o
                        WHERE symbol=%s AND minute_bucket=to_timestamp(%s) AND snapshot_id=%s
                        AND expiry IN (%s,%s) AND abs(quote_age_seconds)<=30
@@ -288,10 +291,17 @@ class Trinity:
         samples[symbol] = [total + spot, count + 1]
         f["vwap"] = (total + spot) / (count + 1)
         side = "PE" if symbol == "NIFTY" else "CE"
-        book = [(k[2], q) for k, q in quotes.items()
-                if k[:2] == (symbol, expiry) and k[3] == side and quote_ok(q, now)]
+        side_quotes = [(k[2], q) for k, q in quotes.items()
+                       if k[:2] == (symbol, expiry) and k[3] == side]
+        book = [(strike, q) for strike, q in side_quotes if quote_ok(q, now)]
         if not book:
-            events.append(("REJECT", dict(f, engine=MASTER, decision="EMPTY_BOOK")))
+            ages = [now - q["ts"] for _, q in side_quotes]
+            fresh_count = sum(abs(age) <= 30 for age in ages)
+            events.append(("REJECT", dict(f, engine=MASTER, decision="EMPTY_BOOK",
+                                          book_quotes_seen=len(side_quotes),
+                                          book_quotes_within_age_limit=fresh_count,
+                                          book_min_signed_age_seconds=min(ages, default=None),
+                                          book_max_signed_age_seconds=max(ages, default=None))))
             return
         atm, _ = min(book, key=lambda row: abs(row[0]-spot))
         wall, wq = max(book, key=lambda row: row[1].get("oi") or 0)

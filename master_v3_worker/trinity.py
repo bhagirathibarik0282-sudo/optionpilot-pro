@@ -29,7 +29,12 @@ def contracts(instruments, symbol, day):
     expiries = sorted({r["expiry"] for r in instruments
                        if r.get("name") == symbol and r.get("instrument_type") in ("CE", "PE")
                        and r.get("expiry") and r["expiry"] >= day})
-    return expiries[:2]
+    current = next((expiry for expiry in expiries if eligible(symbol, (expiry - day).days)), None)
+    if current is None:
+        return []
+    following = next((expiry for expiry in expiries
+                      if expiry > current and 8 <= (expiry - day).days <= 15), None)
+    return [current] if following is None else [current, following]
 
 
 def strike_for(engine, symbol, side, atm):

@@ -366,16 +366,19 @@ export async function dbLoadRecent<T>(kind: string, limit: number, startupOnly =
   }
 }
 
-export async function dbUpsertMarketSnapshot1m(row: MarketSnapshot1mRow): Promise<void> {
+export async function dbUpsertMarketSnapshot1m(row: MarketSnapshot1mRow, requireWrite = false): Promise<void> {
   const p = getPool();
-  if (!p) return;
+  if (!p) {
+    if (requireWrite) throw new Error('Market snapshot pool unavailable');
+    return;
+  }
   try {
     // Prefer the whole H1 market row, which carries its evaluated truth status.
     // Never attach retained truth to a different Storage V3 snapshot. Storage
     // can insert standalone rows and invalidate its own rows; H1 can likewise
     // replace its own row with PARTIAL/null. Identical H1 retries retain their
     // original receipt proof. Changed rows receive a new write time.
-    await p.query(`
+    const result = await p.query(`
       INSERT INTO market_snapshot_1m (
         symbol, minute_bucket, snapshot_id, exchange_timestamp, backend_timestamp, freshness_status,
         spot_ltp, spot_open, spot_high, spot_low, spot_prev_close, vwap, pdh, pdl, gap_percent,
@@ -411,7 +414,9 @@ export async function dbUpsertMarketSnapshot1m(row: MarketSnapshot1mRow): Promis
       row.futureLtp ?? null,row.futureVwap ?? null,row.futureOi ?? null,row.futureOiChange ?? null,row.futureVolume ?? null,row.futureBasis ?? null,
       row.indiaVix ?? null,row.indiaVixChange ?? null,row.calculationVersion ?? null,
     ]);
+    if (requireWrite && result.rowCount !== 1) throw new Error('Market snapshot not written');
   } catch (err) {
+    if (requireWrite) throw err;
     console.error("[DB] market_snapshot_1m upsert failed:", err instanceof Error ? err.message : err);
   }
 }

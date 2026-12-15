@@ -86,6 +86,7 @@ export interface H1RecordRequest {
   now?: Date;
   candidateKeys?: ReadonlySet<string>;
   wallKeys?: ReadonlySet<string>;
+  requireWrite?: boolean;
 }
 
 const RESEARCH_ELIGIBLE = new Set<H1TruthVerdict>(["TRUE"]);
@@ -297,7 +298,8 @@ export async function recordH1Snapshot(request: H1RecordRequest): Promise<void> 
       calculationVersion: request.calculationVersion,
     };
 
-    await dbUpsertMarketSnapshot1m(marketRow);
+    await dbUpsertMarketSnapshot1m(marketRow, request.requireWrite);
+    let savedOptionRows = 0;
 
     for (const expiry of market.expiries) {
       const expiryDate = safeDateOnly(expiry.expiryDate);
@@ -368,6 +370,10 @@ export async function recordH1Snapshot(request: H1RecordRequest): Promise<void> 
         optionRows.push(row);
       }
       const batch = await dbUpsertOptionSnapshots1m(optionRows);
+      savedOptionRows += batch.written;
+      if (request.requireWrite && (batch.failed > 0 || batch.written !== optionRows.length)) {
+        throw new Error('Early option snapshot batch incomplete');
+      }
       if (batch.failed > 0) {
         await dbInsert("H1_RECORDER_ERROR", {
           symbol: market.symbol,
@@ -415,7 +421,9 @@ export async function recordH1Snapshot(request: H1RecordRequest): Promise<void> 
       };
       await dbUpsertChainState1m(chainRow);
     }
+    if (request.requireWrite && savedOptionRows === 0) throw new Error('No early option rows written');
   } catch (err) {
+    if (request.requireWrite) throw err;
     await dbInsert("H1_RECORDER_ERROR", {
       symbol: market.symbol,
       snapshotId: market.snapshotId,

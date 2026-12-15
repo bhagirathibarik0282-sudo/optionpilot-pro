@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext, Script } from 'node:vm';
 import { transformSync } from 'esbuild';
+import { createIndependentRecorder } from '../h1-independent-recorder.js';
 import { isClosingObservationAt, standardIndexObservationClose } from '../index-observation-session.js';
 import { isIndianEquityMarketOpenAt } from '../market-session-calendar.js';
 import { buildH1ReplayContinuity, parseH1ReplayRequest } from '../h1-replay-http.js';
@@ -41,6 +42,7 @@ test('actual scheduler records each closing minute without business processing o
   class Clock extends Date { constructor(v?: any) { super(v === undefined ? at : v); } }
   runInNewContext(server.slice(start, end), {
     Date: Clock, isClosingObservationAt,
+    process: { env: {} },
     isMarketOpenNowServer: () => isIndianEquityMarketOpenAt(new Date(at)),
     setInterval: (fn: () => Promise<void>, ms: number) => { assert.equal(ms, 30000); tick = fn; },
     captureRecorderSnapshot: (...args: unknown[]) => captures.push(args),
@@ -75,6 +77,63 @@ test('actual observation-only capture writes H1 then returns before selector, jo
   await capture('SCHEDULED_1MIN_ARCHIVE', true);
   assert.equal(calls.length, 2);
   assert.equal(calls[0].length, 2); // No candidate decisions supplied.
+});
+
+
+test('production recorder callback publishes NIFTY before the shared fetch finishes', { timeout: 2_000 }, async () => {
+  const start = server.indexOf('async function captureRecorderSnapshot(');
+  const end = server.indexOf('// ============== DAILY JOURNAL', start);
+  assert.ok(start >= 0 && end > start);
+  const code = transformSync(server.slice(start, end), { loader: 'ts' }).code;
+  const at = '2026-12-15T04:30:31Z', cutoff = Date.parse('2026-12-15T04:31:00Z');
+  const markets = {
+    NIFTY: { symbol: 'NIFTY', timestamp: at },
+    BANKNIFTY: { symbol: 'BANKNIFTY', timestamp: at },
+    SENSEX: { symbol: 'SENSEX', timestamp: at },
+  };
+  let release!: () => void;
+  const sharedPending = new Promise<void>(resolve => { release = resolve; });
+  let earlyWrite!: () => void;
+  const firstWrite = new Promise<void>(resolve => { earlyWrite = resolve; });
+  const writes: { symbols: string[]; strict: boolean }[] = [];
+  class Clock extends Date { constructor(v?: any) { super(v === undefined ? at : v); } static now() { return Date.parse(at); } }
+  const capture = runInNewContext(code + '\ncaptureRecorderSnapshot;', {
+    Date: Clock,
+    indiaTradingDate: () => '2026-12-15',
+    recorderSession: { tradingDate: '2026-12-15' },
+    resolveVerifiedKiteAuthoritySession: async () => ({ status: { active: true },
+      session: { accessToken: 'fixture', userId: 'fixture', loginTime: Date.parse(at), expiresAt: cutoff + 60_000 } }),
+    createIndependentRecorder: (limit: number, writer: (market: typeof markets.NIFTY) => Promise<boolean>) =>
+      createIndependentRecorder(limit, writer, Clock.now),
+    refreshMarketSnapshot: async (_session: unknown, ready: (market: typeof markets.NIFTY) => void) => {
+      ready(markets.NIFTY);
+      await sharedPending;
+      ready(markets.SENSEX);
+      return markets;
+    },
+    computeTruthReport: () => ({ overallVerdict: 'TRUE' }),
+    recordH1FromRuntimeSnapshot: async (snapshot: object, _truth: object, _version: unknown, _decisions: unknown, strict = false) => {
+      const symbols = Object.keys(snapshot);
+      writes.push({ symbols, strict });
+      if (strict && symbols[0] === 'NIFTY') earlyWrite();
+      if (strict && symbols[0] === 'SENSEX') throw new Error('Incomplete early write');
+      return { attempted: symbols.length };
+    },
+    console: { error: (...args: unknown[]) => { throw Error(JSON.stringify(args)); } },
+  });
+  const captureDone = capture('SCHEDULED_1MIN_ARCHIVE', true, cutoff);
+  try {
+    await firstWrite;
+    assert.deepEqual(writes, [{ symbols: ['NIFTY'], strict: true }]);
+  } finally {
+    release();
+    await captureDone;
+  }
+  assert.deepEqual(writes, [
+    { symbols: ['NIFTY'], strict: true },
+    { symbols: ['SENSEX'], strict: true },
+    { symbols: ['BANKNIFTY', 'SENSEX'], strict: false },
+  ]);
 });
 
 test('dashboard full-session selection uses the same clock and emits valid scripts', async () => {

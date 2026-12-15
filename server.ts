@@ -4545,7 +4545,9 @@ setInterval(async () => {
   lastRecorderSlot = slot;
   recorderCaptureInFlight = true;
   try {
-    await captureRecorderSnapshot(closing ? "CLOSING_OBSERVATION_1MIN" : observationOnly ? "SCHEDULED_1MIN_ARCHIVE" : "SCHEDULED_3MIN", observationOnly, independentCutoffMs);
+    const reason = closing ? "CLOSING_OBSERVATION_1MIN" : observationOnly ? "SCHEDULED_1MIN_ARCHIVE" : "SCHEDULED_3MIN";
+    if (independentCutoffMs === undefined) await captureRecorderSnapshot(reason, observationOnly);
+    else await captureRecorderSnapshot(reason, observationOnly, independentCutoffMs);
   } finally {
     recorderCaptureInFlight = false;
   }

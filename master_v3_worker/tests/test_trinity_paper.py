@@ -1,1 +1,173 @@
-aW1wb3J0IGFzdAppbXBvcnQganNvbgppbXBvcnQgb3MKaW1wb3J0IHN1YnByb2Nlc3MKaW1wb3J0IHN5cwppbXBvcnQgdW5pdHRlc3QKZnJvbSBkYXRldGltZSBpbXBvcnQgZGF0ZSwgZGF0ZXRpbWUsIHRpbWVkZWx0YQpmcm9tIHBhdGhsaWIgaW1wb3J0IFBhdGgKCmZyb20gdHJpbml0eSBpbXBvcnQgKElTVCwgUEFOSUMsIE1XUiwgTUFTVEVSLCBQRSwgU1gsIGFkbWl0LCBjb250cmFjdHMsCiAgICAgICAgICAgICAgICAgICAgIGluaXRpYWwsIG1hcmssIHJlYXNvbiwgcm9sbG92ZXIsIHNpZ25hbHMsIHN0cmlrZV9mb3IpCgoKZGVmIHN0YW1wKGRheT0iMjAyNi0xMi0xMSIsIGNsb2NrPSIxMDowMCIpOgogICAgcmV0dXJuIGRhdGV0aW1lLmZyb21pc29mb3JtYXQoZGF5KyJUIitjbG9jaykucmVwbGFjZSh0emluZm89SVNUKS50aW1lc3RhbXAoKQoKCmRlZiBxdW90ZSh0LCBiaWQ9MTAwLCBhc2s9MTAwKToKICAgIHJldHVybiBkaWN0KHRzPXQsIGJpZD1iaWQsIGFzaz1hc2ssIGx0cD1hc2spCgoKY2xhc3MgVHJpbml0eVRlc3RzKHVuaXR0ZXN0LlRlc3RDYXNlKToKICAgIGRlZiBzZXRVcChzZWxmKToKICAgICAgICBzZWxmLnQgPSBzdGFtcCgpCiAgICAgICAgc2VsZi5zdGF0ZSA9IGluaXRpYWwoKQogICAgICAgIHJvbGxvdmVyKHNlbGYuc3RhdGUsIHNlbGYudCkKICAgICAgICBzZWxmLmYgPSBkaWN0KHN5bWJvbD0iTklGVFkiLCBzaWduYWxfdD1zZWxmLnQtMSwgZXhwaXJ5PSIyMDI2LTEyLTE1IiwgZHRlPTQsCiAgICAgICAgICAgICAgICAgICAgICBsb3Rfc2l6ZT02NSwgZnJlc2huZXNzPVRydWUsIGF0bT0yMzAwMCwgc3BvdD0yMzAwMiwgdndhcD0yMzAwMCwKICAgICAgICAgICAgICAgICAgICAgIGN3X3dhbGxfb2lfY2hnXzVtX3BjdD0tMS41LCBzcG90X21vdmVfMm09MSwgaXZfc2tldz0yLjM1LAogICAgICAgICAgICAgICAgICAgICAgbndfYnVsbF9zaGlmdD1UcnVlKQogICAgICAgIHNlbGYuc2lnID0gKFBBTklDLCBQQU5JQywgIkNFIikKCiAgICBkZWYgb3BlbihzZWxmLCAqKmNoYW5nZXMpOgogICAgICAgIHJldHVybiBhZG1pdChzZWxmLnN0YXRlLCBkaWN0KHNlbGYuZiwgKipjaGFuZ2VzKSwgc2VsZi5zaWcsIHF1b3RlKHNlbGYudCksIHNlbGYudCwgMSkKCiAgICBkZWYgdGVzdF9jbG9ja19za2V3X2FuZF9yZWNlaXB0X2N1dG9mZihzZWxmKToKICAgICAgICBmcm9tIHRyaW5pdHkgaW1wb3J0IGJpZF9vawogICAgICAgIGZvciBhZ2UgaW4gKC0zMCwgLTIyLCAtMTYsIDAsIDMwKToKICAgICAgICAgICAgc2VsZi5hc3NlcnRUcnVlKGJpZF9vayhkaWN0KHF1b3RlKHNlbGYudC1hZ2UpLCByZWNlaXZlZD1zZWxmLnQpLCBzZWxmLnQpKQogICAgICAgIGZvciBhZ2UgaW4gKC0zMSwgMzEpOgogICAgICAgICAgICBzZWxmLmFzc2VydEZhbHNlKGJpZF9vayhkaWN0KHF1b3RlKHNlbGYudC1hZ2UpLCByZWNlaXZlZD1zZWxmLnQpLCBzZWxmLnQpKQogICAgICAgIHNlbGYuYXNzZXJ0RmFsc2UoYmlkX29rKGRpY3QocXVvdGUoc2VsZi50KzE2KSwgcmVjZWl2ZWQ9c2VsZi50KzEpLCBzZWxmLnQpKQogICAgICAgIG9sZCA9IGRpY3QocXVvdGUoc2VsZi50KzE2KSwgcmVjZWl2ZWQ9c2VsZi50LTIpCiAgICAgICAgc2VsZi5hc3NlcnRFcXVhbChhZG1pdChzZWxmLnN0YXRlLCBzZWxmLmYsIHNlbGYuc2lnLCBvbGQsIHNlbGYudCwgMSksICJRVU9URSIpCgogICAgQHVuaXR0ZXN0LnNraXBVbmxlc3MoaGFzYXR0cihfX2ltcG9ydF9fKCJ0aW1lIiksICJ0enNldCIpLCAicmVxdWlyZXMgcHJvY2VzcyBUWiBzdXBwb3J0IikKICAgIGRlZiB0ZXN0X2tpdGVfbmFpdmVfZXhjaGFuZ2VfY2xvY2tfbWF0Y2hlc19wcm9jZXNzX3RpbWV6b25lKHNlbGYpOgogICAgICAgIGltcG9ydCB0aW1lCiAgICAgICAgZnJvbSB0cmluaXR5IGltcG9ydCBxdW90ZV9vawogICAgICAgIGZyb20gdHJpbml0eV9ydW50aW1lIGltcG9ydCBUcmluaXR5CgogICAgICAgIG9yaWdpbmFsX3R6ID0gb3MuZW52aXJvbi5nZXQoIlRaIikKICAgICAgICBtZXRhID0gZGljdChzeW1ib2w9IlNFTlNFWCIsIGV4cGlyeT0iMjAyNi0xMi0xNyIsIHN0cmlrZT04NDQwMCwgc2lkZT0iQ0UiKQogICAgICAgIHRyeToKICAgICAgICAgICAgZm9yIHpvbmUgaW4gKCJVVEMiLCAiQXNpYS9Lb2xrYXRhIik6CiAgICAgICAgICAgICAgICBvcy5lbnZpcm9uWyJUWiJdID0gem9uZQogICAgICAgICAgICAgICAgdGltZS50enNldCgpCiAgICAgICAgICAgICAgICBmb3IgYWdlIGluICgtMzEsIC0zMCwgMCwgMzAsIDMxKToKICAgICAgICAgICAgICAgICAgICBmb3IgdHogaW4gKE5vbmUsIElTVCk6CiAgICAgICAgICAgICAgICAgICAgICAgIHdpdGggc2VsZi5zdWJUZXN0KHpvbmU9em9uZSwgYWdlPWFnZSwgdHo9dHopOgogICAgICAgICAgICAgICAgICAgICAgICAgICAgd29ya2VyID0gVHJpbml0eSgpCiAgICAgICAgICAgICAgICAgICAgICAgICAgICB0aWNrID0gZGljdChleGNoYW5nZV90aW1lc3RhbXA9ZGF0ZXRpbWUuZnJvbXRpbWVzdGFtcChzZWxmLnQtYWdlLCB0eiksCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICBkZXB0aD1kaWN0KGJ1eT1bZGljdChwcmljZT0xMDApXSwgc2VsbD1bZGljdChwcmljZT0xMDEpXSksCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICBsYXN0X3ByaWNlPTEwMCkKICAgICAgICAgICAgICAgICAgICAgICAgICAgIHdvcmtlci5xdW90ZShtZXRhLCB0aWNrLCBzZWxmLnQpCiAgICAgICAgICAgICAgICAgICAgICAgICAgICByZWNlaXZlZCA9IG5leHQoaXRlcih3b3JrZXIucXVvdGVzLnZhbHVlcygpKSkKICAgICAgICAgICAgICAgICAgICAgICAgICAgIHNlbGYuYXNzZXJ0RXF1YWwocmVjZWl2ZWRbInRzIl0sIHNlbGYudC1hZ2UpCiAgICAgICAgICAgICAgICAgICAgICAgICAgICBzZWxmLmFzc2VydEVxdWFsKHF1b3RlX29rKHJlY2VpdmVkLCBzZWxmLnQpLCBhYnMoYWdlKSA8PSAzMCkKICAgICAgICBmaW5hbGx5OgogICAgICAgICAgICBpZiBvcmlnaW5hbF90eiBpcyBOb25lOgogICAgICAgICAgICAgICAgb3MuZW52aXJvbi5wb3AoIlRaIiwgTm9uZSkKICAgICAgICAgICAgZWxzZToKICAgICAgICAgICAgICAgIG9zLmVudmlyb25bIlRaIl0gPSBvcmlnaW5hbF90egogICAgICAgICAgICB0aW1lLnR6c2V0KCkKCiAgICBkZWYgdGVzdF90aHJlc2hvbGRzKHNlbGYpOgogICAgICAgIHNlbGYuYXNzZXJ0RXF1YWwoW3NbMF0gZm9yIHMgaW4gc2lnbmFscyhzZWxmLmYpXSwgW1BBTklDLCBNV1JdKQogICAgICAgIGZvciBmaWVsZCwgdmFsIGluIFsoJ2l2X3NrZXcnLCAyLjM0KSwgKCdzcG90X21vdmVfMm0nLCAwKSwgKCdjd193YWxsX29pX2NoZ181bV9wY3QnLCAtMS40OTkpXToKICAgICAgICAgICAgc2VsZi5hc3NlcnROb3RJbihzZWxmLnNpZywgc2lnbmFscyhkaWN0KHNlbGYuZiwgKip7ZmllbGQ6IHZhbH0pKSkKICAgICAgICBmb3IgcmVnaW1lIGluICgiQSIsICJDIiwgTm9uZSk6CiAgICAgICAgICAgIHNlbGYuYXNzZXJ0Tm90SW4oc2VsZi5zaWcsIHNpZ25hbHMoZGljdChzZWxmLmYsIHN5bWJvbD0iU0VOU0VYIiwgcmVnaW1lPXJlZ2ltZSkpKQogICAgICAgICAgICBzZWxmLmFzc2VydEluKHNlbGYuc2lnLCBzaWduYWxzKGRpY3Qoc2VsZi5mLCByZWdpbWU9cmVnaW1lKSkpCiAgICAgICAgc2VsZi5hc3NlcnROb3RJbihzZWxmLnNpZywgc2lnbmFscyhkaWN0KHNlbGYuZiwgZHRlPTIpKSkKCiAgICBkZWYgdGVzdF9jb250cmFjdHMoc2VsZik6CiAgICAgICAgc2VsZi5hc3NlcnRFcXVhbChzdHJpa2VfZm9yKE1BU1RFUiwgIk5JRlRZIiwgIlBFIiwgMjMwMDApLCAyMzA1MCkKICAgICAgICBzZWxmLmFzc2VydEVxdWFsKHN0cmlrZV9mb3IoUEFOSUMsICJOSUZUWSIsICJDRSIsIDIzMDAwKSwgMjI5NTApCiAgICAgICAgc2VsZi5hc3NlcnRFcXVhbChzdHJpa2VfZm9yKE1BU1RFUiwgIlNFTlNFWCIsICJDRSIsIDc1MDAwKSwgNzQ5MDApCiAgICAgICAgc2VsZi5hc3NlcnRFcXVhbChzdHJpa2VfZm9yKE1XUiwgIk5JRlRZIiwgIkNFIiwgMjMwMDApLCAyMzAwMCkKICAgICAgICBkYXkgPSBkYXRlKDIwMjYsIDEyLCAxMSkKICAgICAgICByb3dzID0gW2RpY3QoZXhwaXJ5PWRheSt0aW1lZGVsdGEoZGF5cz1uKSwgbmFtZT0iTklGVFkiLCBpbnN0cnVtZW50X3R5cGU9IkNFIikKICAgICAgICAgICAgICAgIGZvciBuIGluICg3LCAwLCAxNCldCiAgICAgICAgc2VsZi5hc3NlcnRFcXVhbChjb250cmFjdHMocm93cywgIk5JRlRZIiwgZGF5KSwgW2RheSwgZGF5K3RpbWVkZWx0YShkYXlzPTcpXSkKCiAgICBkZWYgdGVzdF9tb3JuaW5nX2xpbWl0KHNlbGYpOgogICAgICAgIHNpZyA9IChNV1IsICJIMkFfTUFYMV9BTSIsICJDRSIpCiAgICAgICAgc2VsZi5hc3NlcnRFcXVhbChhZG1pdChzZWxmLnN0YXRlLCBzZWxmLmYsIHNpZywgcXVvdGUoc2VsZi50KSwgc2VsZi50LCAxKSwgIk9QRU4iKQogICAgICAgIHNlbGYuc3RhdGVbInBvc2l0aW9ucyJdLmNsZWFyKCkKICAgICAgICBzZWxmLmFzc2VydEVxdWFsKGFkbWl0KHNlbGYuc3RhdGUsIHNlbGYuZiwgc2lnLCBxdW90ZShzZWxmLnQpLCBzZWxmLnQsIDEpLCAiTU9STklOR19MSU1JVCIpCiAgICAgICAgc2VsZi5hc3NlcnRGYWxzZShhbnkoc1swXSA9PSBNV1IgZm9yIHMgaW4gc2lnbmFscyhkaWN0KHNlbGYuZiwgc2lnbmFsX3Q9c3RhbXAoY2xvY2s9IjExOjAwIikpKSkpCgogICAgZGVmIHRlc3RfZ2xvYmFsX2NhcF9kdXBsaWNhdGVfYW5kX3dhdGNoZG9nKHNlbGYpOgogICAgICAgIGZvciBnYXAgaW4gKDE4MSwgTm9uZSk6CiAgICAgICAgICAgIHNlbGYuYXNzZXJ0RXF1YWwoYWRtaXQoc2VsZi5zdGF0ZSwgc2VsZi5mLCBzZWxmLnNpZywgcXVvdGUoc2VsZi50KSwgc2VsZi50LCBnYXApLCAiRkVFRCIpCiAgICAgICAgc2VsZi5hc3NlcnRFcXVhbChzZWxmLm9wZW4oZnJlc2huZXNzPUZhbHNlKSwgIkZFRUQiKQogICAgICAgIHNlbGYuYXNzZXJ0RXF1YWwoYWRtaXQoc2VsZi5zdGF0ZSwgc2VsZi5mLCBzZWxmLnNpZywgcXVvdGUoc2VsZi50LTMxKSwgc2VsZi50LCAxODApLCAiUVVPVEUiKQogICAgICAgIHNlbGYuYXNzZXJ0RXF1YWwoYWRtaXQoc2VsZi5zdGF0ZSwgc2VsZi5mLCBzZWxmLnNpZywgcXVvdGUoc2VsZi50LCA5OSwgMTAwKSwgc2VsZi50LCAxODApLCAiU1BSRUFEIikKICAgICAgICBzZWxmLmFzc2VydEVxdWFsKHNlbGYub3BlbigpLCAiT1BFTiIpCiAgICAgICAgc2VsZi5hc3NlcnRFcXVhbChzZWxmLm9wZW4oKSwgIkNBUEFDSVRZIikKICAgICAgICBzZWxmLmFzc2VydEVxdWFsKHNlbGYub3BlbihhdG09MjMwNTApLCAiQ09PTERPV04iKQogICAgICAgIGZvciBpIGluIHJhbmdlKDEsNCk6CiAgICAgICAgICAgIHNlbGYudCArPSA5MDAKICAgICAgICAgICAgc2VsZi5mWyJzaWduYWxfdCJdID0gc2VsZi50LTEKICAgICAgICAgICAgc2VsZi5hc3NlcnRFcXVhbChzZWxmLm9wZW4oYXRtPTIzMDAwK2kqNTApLCAiT1BFTiIpCiAgICAgICAgc2VsZi5hc3NlcnRFcXVhbChzZWxmLm9wZW4oYXRtPTIzMjAwKSwgIkNBUEFDSVRZIikKCiAgICBkZWYgdGVzdF9kYWlseV93ZWVrbHlfYW5kX3Jlc3RhcnQoc2VsZik6CiAgICAgICAgc2VsZi5vcGVuKCkKICAgICAgICBzZWxmLnN0YXRlWyJ3ZWVrbHkiXSA9IC00NTAwCiAgICAgICAga2V5ID0gKCJOSUZUWSIsIHNlbGYuZlsiZXhwaXJ5Il0sIDIyOTUwLCAiQ0UiKQogICAgICAgIGNsb3NlZCwgXyA9IG1hcmsoc2VsZi5zdGF0ZSwge2tleTogcXVvdGUoc2VsZi50KzIsIDQ2LCA0Nil9LCBzZWxmLnQrMikKICAgICAgICBzZWxmLmFzc2VydEVxdWFsKGNsb3NlZFswXVsibmV0X3BubF9pbnIiXSwgLTM2NTApCiAgICAgICAgc2VsZi5hc3NlcnRFcXVhbChjbG9zZWRbMF1bImV4aXRfcmVhc29uIl0sICJEQUlMWV9CUkVBS0VSIikKICAgICAgICBzdGF0ZSA9IGpzb24ubG9hZHMoanNvbi5kdW1wcyhzZWxmLnN0YXRlKSkKICAgICAgICBzZWxmLmFzc2VydFRydWUoc3RhdGVbIndlZWtfc3RvcCJdKQogICAgICAgIHJvbGxvdmVyKHN0YXRlLCBzdGFtcCgiMjAyNi0xMi0xMiIpKQogICAgICAgIHNlbGYuYXNzZXJ0RmFsc2Uoc3RhdGVbImRheV9zdG9wIl0pCiAgICAgICAgc2VsZi5hc3NlcnRUcnVlKHN0YXRlWyJ3ZWVrX3N0b3AiXSkKICAgICAgICByb2xsb3ZlcihzdGF0ZSwgc3RhbXAoIjIwMjYtMTItMTQiKSkKICAgICAgICBzZWxmLmFzc2VydEZhbHNlKHN0YXRlWyJ3ZWVrX3N0b3AiXSkKCiAgICBkZWYgdGVzdF9lb2RfcmVxdWlyZXNfYmlkKHNlbGYpOgogICAgICAgIHNlbGYub3BlbigpCiAgICAgICAgZGVhZGxpbmUgPSBzdGFtcChjbG9jaz0iMTU6MTUiKQogICAgICAgIGNsb3NlZCwgbWlzc2luZyA9IG1hcmsoc2VsZi5zdGF0ZSwge30sIGRlYWRsaW5lKQogICAgICAgIHNlbGYuYXNzZXJ0VHJ1ZShtaXNzaW5nKQogICAgICAgIHNlbGYuYXNzZXJ0RmFsc2UoY2xvc2VkKQogICAgICAgIGtleSA9ICgiTklGVFkiLCBzZWxmLmZbImV4cGlyeSJdLCAyMjk1MCwgIkNFIikKICAgICAgICBjbG9zZWQsIF8gPSBtYXJrKHNlbGYuc3RhdGUsIHtrZXk6IHF1b3RlKGRlYWRsaW5lLDEwMSwxMDEuMSl9LCBkZWFkbGluZSkKICAgICAgICBzZWxmLmFzc2VydEVxdWFsKChjbG9zZWRbMF1bImV4aXRfcmVhc29uIl0sY2xvc2VkWzBdWyJuZXRfcG5sX2luciJdKSwgKCJFT0RfMTUxNSIsLTc1KSkKCiAgICBkZWYgdGVzdF9saXZlX2xvdF90cmFuc2l0aW9uX2FuZF9leGl0X3dpdGhfYmlkX29ubHkoc2VsZik6CiAgICAgICAgc2VsZi50ID0gc3RhbXAoIjIwMjctMDEtMDQiKQogICAgICAgIHJvbGxvdmVyKHNlbGYuc3RhdGUsc2VsZi50KQogICAgICAgIHNlbGYuZi51cGRhdGUoc3ltYm9sPSJTRU5TRVgiLGV4cGlyeT0iMjAyNy0wMS0wOCIsbG90X3NpemU9MjAsc2lnbmFsX3Q9c2VsZi50LTEpCiAgICAgICAgc2VsZi5hc3NlcnRFcXVhbChzZWxmLm9wZW4oKSwiTE9UX01BU1RFUl9NSVNNQVRDSCIpCiAgICAgICAgc2VsZi5hc3NlcnRFcXVhbChzZWxmLm9wZW4obG90X3NpemU9MjUpLCJPUEVOIikKICAgICAgICBrZXk9KCJTRU5TRVgiLCBzZWxmLmZbImV4cGlyeSJdLCAyMjkwMCwgIkNFIikKICAgICAgICBjbG9zZWQsXz1tYXJrKHNlbGYuc3RhdGUse2tleTpkaWN0KHRzPXNlbGYudCsxLGJpZD04NCl9LHNlbGYudCsxKQogICAgICAgIHNlbGYuYXNzZXJ0RXF1YWwoY2xvc2VkWzBdWyJuZXRfcG5sX2luciJdLC01MzUpCgogICAgZGVmIHRlc3RfbG9ja2VkX2V4aXRzKHNlbGYpOgogICAgICAgIGZvciBlbmdpbmUsIGxlZywgcGVhaywgYmlkLCB3aHkgaW4gWyhNQVNURVIsU1gsMTEwLDEwMi4zLCJUUkFJTF9EWU4iKSwKICAgICAgICAgICAgICAgIChNQVNURVIsUEUsMTEyLDEwMCwiVFJBSUxfQkUiKSwgKE1BU1RFUixQRSwxMjAsMTIwLCJUR1QiKSwKICAgICAgICAgICAgICAgIChNV1IsIkgyQV9NQVgxX0FNIiwxMjUsMTI1LCJUR1QiKSwgKFBBTklDLFBBTklDLDEwMCw4NSwiU0wiKV06CiAgICAgICAgICAgIHA9ZGljdChlbmdpbmU9ZW5naW5lLGxlZz1sZWcsZW50cnlfYXNrPTEwMCxiaWQ9YmlkLHBlYWs9cGVhayxlbnRyeV90PXNlbGYudCkKICAgICAgICAgICAgc2VsZi5hc3NlcnRFcXVhbChyZWFzb24ocCxzZWxmLnQrMSksd2h5KQogICAgICAgIHNlbGYuYXNzZXJ0RXF1YWwocmVhc29uKGRpY3QoZW5naW5lPVBBTklDLGxlZz1QQU5JQyxlbnRyeV9hc2s9MTAwLGJpZD0xMDEscGVhaz0xMDEsCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICBlbnRyeV90PXNlbGYudCksIHNlbGYudCsxMjAwKSwiVElNRV8yME0iKQoKICAgIGRlZiB0ZXN0X3plcm9fb3JkZXJfcGF0aChzZWxmKToKICAgICAgICByb290ID0gUGF0aChfX2ZpbGVfXykucmVzb2x2ZSgpLnBhcmVudHNbMV0KICAgICAgICBmb3IgbmFtZSBpbiAoIm1haW4ucHkiLCJ0cmluaXR5LnB5IiwidHJpbml0eV9ydW50aW1lLnB5Iik6CiAgICAgICAgICAgIHRyZWUgPSBhc3QucGFyc2UoKHJvb3QvbmFtZSkucmVhZF90ZXh0KCkpCiAgICAgICAgICAgIHNlbGYuYXNzZXJ0RmFsc2UoYW55KGlzaW5zdGFuY2Uobixhc3QuQXR0cmlidXRlKSBhbmQgbi5hdHRyPT0icGxhY2Vfb3JkZXIiIGZvciBuIGluIGFzdC53YWxrKHRyZWUpKSkKICAgICAgICBwcm9jID0gc3VicHJvY2Vzcy5ydW4oW3N5cy5leGVjdXRhYmxlLCItYyIsImltcG9ydCBjb25maWciXSwgY3dkPXJvb3QsCiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIGVudj1kaWN0KG9zLmVudmlyb24sIEVYRUNVVElPTl9NT0RFPSJMSVZFIiksIGNhcHR1cmVfb3V0cHV0PVRydWUpCiAgICAgICAgc2VsZi5hc3NlcnROb3RFcXVhbChwcm9jLnJldHVybmNvZGUsMCkKICAgICAgICBzZWxmLmFzc2VydEluKGIic3VwcG9ydHMgRVhFQ1VUSU9OX01PREU9UEFQRVIgb25seSIscHJvYy5zdGRlcnIpCgoKaWYgX19uYW1lX18gPT0gIl9fbWFpbl9fIjoKICAgIHVuaXR0ZXN0Lm1haW4oKQo=
+import ast
+import json
+import os
+import subprocess
+import sys
+import unittest
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from trinity import (IST, PANIC, MWR, MASTER, PE, SX, admit, contracts,
+                     initial, mark, reason, rollover, signals, strike_for)
+
+
+def stamp(day="2026-12-11", clock="10:00"):
+    return datetime.fromisoformat(day+"T"+clock).replace(tzinfo=IST).timestamp()
+
+
+def quote(t, bid=100, ask=100):
+    return dict(ts=t, bid=bid, ask=ask, ltp=ask)
+
+
+class TrinityTests(unittest.TestCase):
+    def setUp(self):
+        self.t = stamp()
+        self.state = initial()
+        rollover(self.state, self.t)
+        self.f = dict(symbol="NIFTY", signal_t=self.t-1, expiry="2026-12-15", dte=4,
+                      lot_size=65, freshness=True, atm=23000, spot=23002, vwap=23000,
+                      cw_wall_oi_chg_5m_pct=-1.5, spot_move_2m=1, iv_skew=2.35,
+                      nw_bull_shift=True)
+        self.sig = (PANIC, PANIC, "CE")
+
+    def open(self, **changes):
+        return admit(self.state, dict(self.f, **changes), self.sig, quote(self.t), self.t, 1)
+
+    def test_clock_skew_and_receipt_cutoff(self):
+        from trinity import bid_ok
+        for age in (-30, -22, -16, 0, 30):
+            self.assertTrue(bid_ok(dict(quote(self.t-age), received=self.t), self.t))
+        for age in (-31, 31):
+            self.assertFalse(bid_ok(dict(quote(self.t-age), received=self.t), self.t))
+        self.assertFalse(bid_ok(dict(quote(self.t+16), received=self.t+1), self.t))
+        old = dict(quote(self.t+16), received=self.t-2)
+        self.assertEqual(admit(self.state, self.f, self.sig, old, self.t, 1), "QUOTE")
+
+    @unittest.skipUnless(hasattr(__import__("time"), "tzset"), "requires process TZ support")
+    def test_kite_naive_exchange_clock_matches_process_timezone(self):
+        import time
+        from trinity import quote_ok
+        from trinity_runtime import Trinity
+
+        original_tz = os.environ.get("TZ")
+        meta = dict(symbol="SENSEX", expiry="2026-12-17", strike=84400, side="CE")
+        try:
+            for zone in ("UTC", "Asia/Kolkata"):
+                os.environ["TZ"] = zone
+                time.tzset()
+                for age in (-31, -30, 0, 30, 31):
+                    for tz in (None, IST):
+                        with self.subTest(zone=zone, age=age, tz=tz):
+                            worker = Trinity()
+                            tick = dict(exchange_timestamp=datetime.fromtimestamp(self.t-age, tz),
+                                        depth=dict(buy=[dict(price=100)], sell=[dict(price=101)]),
+                                        last_price=100)
+                            worker.quote(meta, tick, self.t)
+                            received = next(iter(worker.quotes.values()))
+                            self.assertEqual(received["ts"], self.t-age)
+                            self.assertEqual(quote_ok(received, self.t), abs(age) <= 30)
+        finally:
+            if original_tz is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = original_tz
+            time.tzset()
+
+    def test_thresholds(self):
+        self.assertEqual([s[0] for s in signals(self.f)], [PANIC, MWR])
+        for field, val in [('iv_skew', 2.34), ('spot_move_2m', 0), ('cw_wall_oi_chg_5m_pct', -1.499)]:
+            self.assertNotIn(self.sig, signals(dict(self.f, **{field: val})))
+        for regime in ("A", "C", None):
+            self.assertNotIn(self.sig, signals(dict(self.f, symbol="SENSEX", regime=regime)))
+            self.assertIn(self.sig, signals(dict(self.f, regime=regime)))
+        self.assertNotIn(self.sig, signals(dict(self.f, dte=2)))
+
+    def test_contracts(self):
+        self.assertEqual(strike_for(MASTER, "NIFTY", "PE", 23000), 23050)
+        self.assertEqual(strike_for(PANIC, "NIFTY", "CE", 23000), 22950)
+        self.assertEqual(strike_for(MASTER, "SENSEX", "CE", 75000), 74900)
+        self.assertEqual(strike_for(MWR, "NIFTY", "CE", 23000), 23000)
+        day = date(2026, 12, 11)
+        rows = [dict(expiry=day+timedelta(days=n), name="NIFTY", instrument_type="CE")
+                for n in (7, 0, 14)]
+        self.assertEqual(contracts(rows, "NIFTY", day), [day, day+timedelta(days=7)])
+
+    def test_morning_limit(self):
+        sig = (MWR, "H2A_MAX1_AM", "CE")
+        self.assertEqual(admit(self.state, self.f, sig, quote(self.t), self.t, 1), "OPEN")
+        self.state["positions"].clear()
+        self.assertEqual(admit(self.state, self.f, sig, quote(self.t), self.t, 1), "MORNING_LIMIT")
+        self.assertFalse(any(s[0] == MWR for s in signals(dict(self.f, signal_t=stamp(clock="11:00")))))
+
+    def test_global_cap_duplicate_and_watchdog(self):
+        for gap in (181, None):
+            self.assertEqual(admit(self.state, self.f, self.sig, quote(self.t), self.t, gap), "FEED")
+        self.assertEqual(self.open(freshness=False), "FEED")
+        self.assertEqual(admit(self.state, self.f, self.sig, quote(self.t-31), self.t, 180), "QUOTE")
+        self.assertEqual(admit(self.state, self.f, self.sig, quote(self.t, 99, 100), self.t, 180), "SPREAD")
+        self.assertEqual(self.open(), "OPEN")
+        self.assertEqual(self.open(), "CAPACITY")
+        self.assertEqual(self.open(atm=23050), "COOLDOWN")
+        for i in range(1,4):
+            self.t += 900
+            self.f["signal_t"] = self.t-1
+            self.assertEqual(self.open(atm=23000+i*50), "OPEN")
+        self.assertEqual(self.open(atm=23200), "CAPACITY")
+
+    def test_daily_weekly_and_restart(self):
+        self.open()
+        self.state["weekly"] = -4500
+        key = ("NIFTY", self.f["expiry"], 22950, "CE")
+        closed, _ = mark(self.state, {key: quote(self.t+2, 46, 46)}, self.t+2)
+        self.assertEqual(closed[0]["net_pnl_inr"], -3650)
+        self.assertEqual(closed[0]["exit_reason"], "DAILY_BREAKER")
+        state = json.loads(json.dumps(self.state))
+        self.assertTrue(state["week_stop"])
+        rollover(state, stamp("2026-12-12"))
+        self.assertFalse(state["day_stop"])
+        self.assertTrue(state["week_stop"])
+        rollover(state, stamp("2026-12-14"))
+        self.assertFalse(state["week_stop"])
+
+    def test_eod_requires_bid(self):
+        self.open()
+        deadline = stamp(clock="15:15")
+        closed, missing = mark(self.state, {}, deadline)
+        self.assertTrue(missing)
+        self.assertFalse(closed)
+        key = ("NIFTY", self.f["expiry"], 22950, "CE")
+        closed, _ = mark(self.state, {key: quote(deadline,101,101.1)}, deadline)
+        self.assertEqual((closed[0]["exit_reason"],closed[0]["net_pnl_inr"]), ("EOD_1515",-75))
+
+    def test_live_lot_transition_and_exit_with_bid_only(self):
+        self.t = stamp("2027-01-04")
+        rollover(self.state,self.t)
+        self.f.update(symbol="SENSEX",expiry="2027-01-08",lot_size=20,signal_t=self.t-1)
+        self.assertEqual(self.open(),"LOT_MASTER_MISMATCH")
+        self.assertEqual(self.open(lot_size=25),"OPEN")
+        key=("SENSEX", self.f["expiry"], 22900, "CE")
+        closed,_=mark(self.state,{key:dict(ts=self.t+1,bid=84)},self.t+1)
+        self.assertEqual(closed[0]["net_pnl_inr"],-535)
+
+    def test_locked_exits(self):
+        for engine, leg, peak, bid, why in [(MASTER,SX,110,102.3,"TRAIL_DYN"),
+                (MASTER,PE,112,100,"TRAIL_BE"), (MASTER,PE,120,120,"TGT"),
+                (MWR,"H2A_MAX1_AM",125,125,"TGT"), (PANIC,PANIC,100,85,"SL")]:
+            p=dict(engine=engine,leg=leg,entry_ask=100,bid=bid,peak=peak,entry_t=self.t)
+            self.assertEqual(reason(p,self.t+1),why)
+        self.assertEqual(reason(dict(engine=PANIC,leg=PANIC,entry_ask=100,bid=101,peak=101,
+                                     entry_t=self.t), self.t+1200),"TIME_20M")
+
+    def test_zero_order_path(self):
+        root = Path(__file__).resolve().parents[1]
+        for name in ("main.py","trinity.py","trinity_runtime.py"):
+            tree = ast.parse((root/name).read_text())
+            self.assertFalse(any(isinstance(n,ast.Attribute) and n.attr=="place_order" for n in ast.walk(tree)))
+        proc = subprocess.run([sys.executable,"-c","import config"], cwd=root,
+                              env=dict(os.environ, EXECUTION_MODE="LIVE"), capture_output=True)
+        self.assertNotEqual(proc.returncode,0)
+        self.assertIn(b"supports EXECUTION_MODE=PAPER only",proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

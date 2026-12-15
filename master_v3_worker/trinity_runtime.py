@@ -171,7 +171,8 @@ class Trinity:
             for symbol in COST:
                 item = catalog.get(symbol)
                 f = dict(date_ist=state["day"], symbol=symbol, signal_t=minute,
-                         signal_ist=local(minute).isoformat(), freshness=False)
+                         signal_ist=local(minute).isoformat(), freshness=False,
+                         freshness_checked=False)
                 if item:
                     self.evaluate(cur, state, events, quotes, causal, item, f, now, spots)
                 else:
@@ -251,7 +252,8 @@ class Trinity:
         f.update(spot=spot, vwap=vwap, snapshot_id=snapshot_id, market_quote_t=observed,
                  market_quote_time_source="EXCHANGE" if exchange is not None else "RECORDER_WRITE",
                  market_quote_age_seconds=ts-freshness_bound,
-                 freshness=fresh in (True, "TRUE") and abs(ts-freshness_bound) <= 30)
+                 freshness=fresh in (True, "TRUE") and abs(ts-freshness_bound) <= 30,
+                 freshness_checked=True)
         cur.execute("""SELECT expiry,strike,option_type,bid,ask,oi,iv FROM option_snapshot_1m o
                        WHERE symbol=%s AND minute_bucket=to_timestamp(%s) AND snapshot_id=%s
                        AND expiry IN (%s,%s) AND abs(quote_age_seconds)<=30

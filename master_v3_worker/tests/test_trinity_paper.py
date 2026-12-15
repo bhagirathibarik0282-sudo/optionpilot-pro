@@ -87,10 +87,21 @@ class TrinityTests(unittest.TestCase):
         self.assertEqual(strike_for(PANIC, "NIFTY", "CE", 23000), 22950)
         self.assertEqual(strike_for(MASTER, "SENSEX", "CE", 75000), 74900)
         self.assertEqual(strike_for(MWR, "NIFTY", "CE", 23000), 23000)
-        day = date(2026, 12, 11)
-        rows = [dict(expiry=day+timedelta(days=n), name="NIFTY", instrument_type="CE")
-                for n in (7, 0, 14)]
-        self.assertEqual(contracts(rows, "NIFTY", day), [day, day+timedelta(days=7)])
+
+    def test_contracts_select_cw_and_distinct_nw(self):
+        day = date(2026, 12, 15)
+        for symbol, available, expected in (
+            ("NIFTY", (14, 0, 7), (7, 14)),
+            ("NIFTY", (0, 8, 14), ()),
+            ("SENSEX", (2, 9, 15), ()),
+            ("SENSEX", (2, 8, 15), (8, 15)),
+            ("SENSEX", (2, 8, 16), (8,)),
+        ):
+            with self.subTest(symbol=symbol, available=available):
+                rows = [dict(expiry=day + timedelta(days=dte), name=symbol, instrument_type="CE")
+                        for dte in available]
+                self.assertEqual([(expiry - day).days for expiry in contracts(rows, symbol, day)],
+                                 list(expected))
 
     def test_morning_limit(self):
         sig = (MWR, "H2A_MAX1_AM", "CE")

@@ -199,3 +199,18 @@ test('operating-hours dashboard routes stay with the existing market child',asyn
  for(const path of ['/','/api/research/business-dashboard/view','/api/research/h1-theory-dates','/api/research/intraday-memory?date=2025-10-30'])assert.equal((await fetch(url+path)).status,404,path);
  assert.equal((await fetch(url+'/recorded-dashboard')).status,200);
 });
+
+test('historical fallback keeps PG market and only replaces missing options',async t=>{
+ let reads=0, fail=false;
+ const url=await serve(t,{driveReplaySource:async()=>{reads++;if(fail)throw Error('DRIVE_EOD_CHECKSUM_MISMATCH');return {options:[{}]};},
+  replay:async(request:any,_:any,archive:any)=>({ok:true,request,counts:{markers:1},market:[{spot_ltp:archive?2:1}],
+    options:archive?[{ltp:5}]:[],chain:[],canonical:[]})});
+ const path=url+'/api/research/recorded-dashboard/replay?symbol=NIFTY&date=2026-10-19&from=09:45&to=09:45';
+ const data=await (await fetch(path)).json();
+ assert.equal(data.optionSource,'DRIVE_EOD');
+ assert.equal(data.market.rows[0][data.market.columns.indexOf('spot_ltp')],1);
+ assert.equal(data.options.rows.length,1);
+ fail=true;
+ assert.equal((await fetch(path)).status,503);
+ assert.equal(reads,2);
+});

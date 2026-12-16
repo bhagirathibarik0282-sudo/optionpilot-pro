@@ -105,8 +105,12 @@ export function createRecordedDashboardHandler(dependencies:any={}) {
    if(unifiedRoute&&(url.searchParams.get('format')!=='compact'||url.searchParams.get('canonical')!=='pcr-provenance'))return send(400,{ok:false,error:'COMPACT_PCR_PROVENANCE_REQUIRED'});
    const source=url.searchParams.get('source');
    if(source!==null&&(source!=='drive'||!replayRoute))return send(400,{ok:false,error:'INVALID_REPLAY_SOURCE'});
-   let result;
-   if(source==='drive'){
+   let result = source==='drive' ? undefined : await replay(parsed.value,true);
+   // Only repair an empty historical option window with live truth markers.
+   // Keep the normal market, chain and provenance projections unchanged.
+   const fallback = source===null && result?.ok && result.counts?.markers>0 &&
+    result.options?.length===0 && parsed.value.tradeDate<bnfIstDay(Date.now());
+   if(source==='drive'||fallback){
     let archive;
     try{archive=await driveReplaySource(parsed.value);}
     catch(error){
@@ -115,13 +119,18 @@ export function createRecordedDashboardHandler(dependencies:any={}) {
       ?reason:'DRIVE_EOD_UNAVAILABLE';
      return send(archiveError==='DRIVE_EOD_RECEIPT_UNAVAILABLE'?404:503,{ok:false,error:archiveError,source:'DRIVE_EOD'});
     }
-    result=await replay(parsed.value,true,archive);
-   }else result=await replay(parsed.value,true);
+    const projected=await replay(parsed.value,true,archive);
+    if(fallback && projected.ok){
+     if(!projected.options?.length)return send(503,{ok:false,error:'DRIVE_OPTIONS_MISSING'});
+     result={...result,options:projected.options,counts:{...result.counts,options:projected.options.length},
+       optionSource:'DRIVE_EOD'};
+    }else result=projected;
+   }
    if(!result.ok)return send(503,{ok:false,error:result.reason||'ARCHIVE_QUERY_FAILED'});
-   if(unifiedRoute)return send(200,compactH1Replay(result,true));
+   if(unifiedRoute)return send(200,fallback?{...compactH1Replay(result,true),optionSource:'DRIVE_EOD'}:compactH1Replay(result,true));
    // Verify legacy PCR/PDC using exact archived provenance before discarding bulky canonical rows.
    return send(200,{ok:true,mode:'RECORDED_READ_ONLY',request:result.request,
-    ...(source==='drive'?{source:'DRIVE_EOD'}:{}),
+    ...(source==='drive'?{source:'DRIVE_EOD'}:fallback?{optionSource:'DRIVE_EOD'}:{}),
     market:compactRows(result.market||[]),options:compactRows(resolveRecordedOptionPdc(result)),
     chain:compactRows(resolveRecordedFullPcr(result)),continuity:result.continuity||null});
   }catch{return send(503,{ok:false,error:'RECORDED_STORAGE_UNAVAILABLE',...((ragRoute||historyRoute)?{status:'BLOCKED',reason:'EVIDENCE_SOURCE_UNAVAILABLE'}:{})});}

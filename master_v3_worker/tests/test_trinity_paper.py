@@ -118,13 +118,33 @@ class TrinityTests(unittest.TestCase):
         self.assertEqual(admit(self.state, self.f, self.sig, quote(self.t-31), self.t, 180), "QUOTE")
         self.assertEqual(admit(self.state, self.f, self.sig, quote(self.t, 99, 100), self.t, 180), "SPREAD")
         self.assertEqual(self.open(), "OPEN")
-        self.assertEqual(self.open(), "CAPACITY")
-        self.assertEqual(self.open(atm=23050), "COOLDOWN")
-        for i in range(1,4):
-            self.t += 900
-            self.f["signal_t"] = self.t-1
-            self.assertEqual(self.open(atm=23000+i*50), "OPEN")
+        self.assertEqual(self.open(), "DEDUPED_ACTIVE_POSITION")
+        self.assertEqual(self.open(atm=23050), "DEDUPED_ACTIVE_POSITION")
+        self.state["positions"].clear()
+        self.state = json.loads(json.dumps(self.state))
+        self.assertEqual(self.open(), "COOLDOWN_SKIP")
+        self.t += 900
+        self.f["signal_t"] = self.t-1
+        self.assertEqual(self.open(atm=23050), "OPEN")
+        self.state["positions"] = {
+            str(i): dict(engine="other"+str(i), symbol="NIFTY") for i in range(4)}
         self.assertEqual(self.open(atm=23200), "CAPACITY")
+
+    def test_recorder_write_age_and_stale_guard(self):
+        from trinity_recorder import market_frame
+        bar = self.t - 60
+        now = self.t + 6.8
+        recorded = datetime.fromtimestamp(now-53.2, IST)
+        row = (25684.25, 25829.95, "TRUE", None, recorded, None,
+               "snapshot", "H1_RUNTIME_BRIDGE_V1")
+        f = market_frame(row, now, bar)
+        self.assertTrue(f["freshness"])
+        self.assertAlmostEqual(f["market_quote_age_seconds"], 53.2, places=4)
+        self.assertAlmostEqual(f["bar_close_lag_seconds"], 6.8, places=4)
+        self.assertEqual(f["market_quote_time_source"], "RECORDER_WRITE")
+        self.assertFalse(market_frame(row, now+18, bar)["freshness"])
+        self.assertFalse(market_frame(row, self.t+10.1, bar)["freshness"])
+        self.assertIsNone(market_frame(row[:4]+(None,)+row[5:], now, bar))
 
     def test_daily_weekly_and_restart(self):
         self.open()

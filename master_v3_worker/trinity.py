@@ -88,7 +88,7 @@ def rollover(s, ts):
     if s["week"] != monday:
         s.update(week=monday, weekly=0., week_stop=False)
     if s["day"] != day.isoformat():
-        s.update(day=day.isoformat(), daily=0., day_stop=False, counts={}, stops={}, exits={}, entries={}, features={}, spot_samples={}, signal_dedupe={})
+        s.update(day=day.isoformat(), daily=0., day_stop=False, counts={}, stops={}, exits={}, entries={}, features={}, spot_samples={}, signal_dedupe={}, signal_seen={})
 
 
 def bid_ok(q, now):
@@ -120,6 +120,10 @@ def dedupe_reason(s, f, signal, now, include_pending=False):
         return "DEDUPED_PENDING"
     key = signal_dedupe_key(f, signal)
     last = s.get("signal_dedupe", {}).get(key)
+    if include_pending:
+        seen = s.get("signal_seen", {}).get(key)
+        if seen is not None:
+            last = seen if last is None else max(last, seen)
     cooldown = float(os.getenv("TRINITY_SIGNAL_COOLDOWN_SECONDS", "900"))
     if not isfinite(cooldown) or cooldown < 0:
         raise ValueError("invalid TRINITY_SIGNAL_COOLDOWN_SECONDS")

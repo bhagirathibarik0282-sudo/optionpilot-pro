@@ -6,9 +6,9 @@ import time
 from datetime import datetime
 from fastapi import Response
 from trinity import (COST, MASTER, MWR, PANIC, admit, hm, local,
-                     mark, quote_ok, signals, strike_for)
+                     mark, quote_ok, signals, strike_for, dedupe_reason, signal_dedupe_key)
 from trinity_store import Ledger
-from trinity_features import observe
+from trinity_recorder import hydrate, read_range, update_frame
 from trinity import eligible
 
 log = logging.getLogger(__name__)
@@ -96,7 +96,7 @@ class Trinity:
     def step(self, rt):
         now = time.time()
         minute = int(now // 60) * 60
-        if not 914 <= hm(now) <= 1516 and not getattr(self, "has_open", True):
+        if not 914 <= hm(now) <= 1530 and not getattr(self, "has_open", True):
             return
         if (not getattr(self, "has_open", True) and
                 getattr(self, "last_evaluation", None) == minute):
@@ -157,6 +157,11 @@ class Trinity:
                 # A retry may replay already processed observations; trade admission and
                 # close are serialized by the portfolio row.
                 self.ack_through = ticks[-1][0]
+            # Recovery is allowed through 15:30, but never extends the entry window.
+            if 1501 < hm(now) <= 1530:
+                for symbol, item in catalog.items():
+                    if symbol in COST and item[2] == local(now).date() and eligible(symbol, (item[0]-item[2]).days):
+                        self.recover(cur, state, events, symbol, item, minute-60)
             if not 916 <= hm(now) <= 1501 or state.get("evaluated") == minute:
                 self.committed_minute = minute
                 return
@@ -195,6 +200,12 @@ class Trinity:
             sym = f["symbol"]
             strike = strike_for(engine, sym, side, f["atm"])
             q = quotes.get((sym, f["expiry"], strike, side))
+            f["signal_dedupe_key"] = signal_dedupe_key(f, sig)
+            duplicate = dedupe_reason(state, f, sig, now)
+            if duplicate:
+                events.append(("DECISION", dict(f, engine=engine, leg=leg, side=side,
+                                                strike=strike, decision=duplicate)))
+                continue
             if now < f["feature_minute"] + 60 and (not q or min(q["ts"], q.get("received", q["ts"])) <= f["signal_t"]):
                 state.setdefault("pending", []).append((f, sig))
                 continue
@@ -215,6 +226,18 @@ class Trinity:
                 events.extend(("EXIT", r) for r in closed)
         self.track(state)
 
+    def recover(self, cur, state, events, symbol, item, bar):
+        if hydrate(cur, state, symbol, item, bar):
+            memory = state["features"][symbol + "/" + item[0].isoformat()]
+            events.append(("REGIME_BACKFILL", dict(
+                date_ist=local(bar).date().isoformat(), symbol=symbol,
+                feature_version="ch03-ch04-v1", bar_t=bar,
+                regime=memory.get("regime"),
+                opening_market_rows=memory.get("opening_market_rows", 0),
+                opening_feature_rows=len(memory.get("opening", [])),
+                opening_chain_rows=len(memory.get("opening_chain_rows", [])),
+                spot_samples=memory.get("spot_samples", [0., 0])[1])))
+
     def evaluate(self, cur, state, events, quotes, causal, item, f, now, spots):
         symbol, ts = f["symbol"], f["signal_t"]
         current, following, catalog_day = item
@@ -226,70 +249,43 @@ class Trinity:
         if catalog_day != day or not eligible(symbol, f["dte"]):
             events.append(("DECISION", dict(f, decision="CONTRACT_INELIGIBLE")))
             return
-        # Kite's computed index quotes can lack a last-trade time. For TRUE
-        # H1 rows, require proof that the recorder wrote this version before the
-        # cutoff. The fetch start time provides a conservative age bound.
-        # Read the nullable marker via JSON during recorder-first rollout.
-        cur.execute("""SELECT spot_ltp, vwap, freshness_status, exchange_timestamp,
-                              (to_jsonb(m)->>'recorded_at')::timestamptz, backend_timestamp, snapshot_id
-                       FROM market_snapshot_1m m WHERE symbol=%s AND minute_bucket=to_timestamp(%s)
-                       AND backend_timestamp <= to_timestamp(%s)
-                       AND (to_jsonb(m)->>'recorded_at')::timestamptz <= to_timestamp(%s)
-                       AND (exchange_timestamp IS NOT NULL
-                            OR (exchange_timestamp IS NULL
-                                AND calculation_version='H1_RUNTIME_BRIDGE_V1'
-                                AND freshness_status='TRUE'
-                                AND (to_jsonb(m)->>'recorded_at')::timestamptz
-                                    BETWEEN backend_timestamp AND to_timestamp(%s)))
-                       ORDER BY backend_timestamp DESC LIMIT 1""", (symbol, bar, ts, ts, ts))
-        market = cur.fetchone()
-        if not market:
+        # Persisted memory is recovered before current-bar signal evaluation.
+        rows = read_range(cur, symbol, bar, bar, current, following)
+        if not rows:
             events.append(("REJECT", dict(f, decision="MISSING_MARKET_MINUTE")))
             return
-        spot, vwap, fresh, exchange, recorded, fetch_started, snapshot_id = market
-        observed = (exchange or recorded).timestamp()
-        freshness_bound = (exchange or fetch_started).timestamp()
-        f.update(spot=spot, vwap=vwap, snapshot_id=snapshot_id, market_quote_t=observed,
-                 market_quote_time_source="EXCHANGE" if exchange is not None else "RECORDER_WRITE",
-                 market_quote_age_seconds=ts-freshness_bound,
-                 freshness=fresh in (True, "TRUE") and abs(ts-freshness_bound) <= 30,
-                 freshness_checked=True)
-        cur.execute("""SELECT expiry,strike,option_type,bid,ask,oi,iv FROM option_snapshot_1m o
-                       WHERE symbol=%s AND minute_bucket=to_timestamp(%s) AND snapshot_id=%s
-                       AND expiry IN (%s,%s) AND abs(quote_age_seconds)<=30
-                       AND quote_timestamp IS NOT NULL
-                       AND (to_jsonb(o)->>'recorded_at')::timestamptz
-                           <= to_timestamp(%s) ORDER BY strike,option_type""",
-                    (symbol, bar, snapshot_id, current, following, ts))
-        cw, nw = {}, {}
-        for exp,k,side,bid,ask,oi,iv in cur.fetchall():
-            if exp != current and not 8 <= (exp-day).days <= 15:
-                continue
-            book = cw if exp == current else nw
-            book[k,side.strip()] = dict(bid=bid, ask=ask, oi=oi, iv=iv)
+        _, market, cw, nw = rows[0]
+        self.recover(cur, state, events, symbol, item, bar)
         memory = state.setdefault("features", {}).setdefault(symbol+"/"+expiry, {})
-        features = observe(memory, symbol, bar, spot, cw, nw)
+        frame, features = update_frame(memory, symbol, bar, market, cw, nw, now)
+        if frame is None:
+            events.append(("REJECT", dict(f, decision="MISSING_MARKET_MINUTE")))
+            return
+        f.update(frame)
+        ages = [q["quote_age_seconds"] for q in (*cw.values(), *nw.values())]
+        if ages and min(ages) < -5:
+            warning = dict(f, decision="CLOCK_SKEW_WARN",
+                           option_min_signed_age_seconds=min(ages),
+                           option_skew_rows=sum(age < -5 for age in ages))
+            events.append(("CLOCK_SKEW_WARN", warning))
+            log.warning("CLOCK_SKEW_WARN %s min_signed_age=%s", symbol, min(ages))
+        if not frame["freshness"]:
+            for engine in (PANIC, MWR, MASTER):
+                events.append(("DECISION", dict(f, engine=engine, decision="FEED")))
+            return
         decision_t = time.time()
         f.update(signal_t=decision_t, signal_ist=local(decision_t).isoformat())
         if features:
             f.update(features)
-            self.decide(state, events, f, (PANIC, MWR))
+            self.decide(state, events, f, (PANIC, MWR), cw)
         else:
             events.append(("REJECT", dict(f, decision="NO_COMMON_ATM")))
-        f.update(causal)
-        # Master V3 uses the nearest valid contract, its OI wall, and the running
-        # mean of sampled spots from the existing worker. Recorder VWAP is retained
-        # separately for the other two engines.
-        f["archive_vwap"] = f["vwap"]
-        live_spot = spots.get(symbol)
-        if not live_spot or not 0 <= now - live_spot[1] <= 30:
-            events.append(("REJECT", dict(f, engine=MASTER, decision="SPOT_STALE")))
-            return
-        spot = f["spot"] = live_spot[0]
-        samples = state.setdefault("spot_samples", {})
-        total, count = samples.get(symbol, [0., 0])
-        samples[symbol] = [total + spot, count + 1]
-        f["vwap"] = (total + spot) / (count + 1)
+        # Causal heavyweight/sector inputs may not override recorder identity,
+        # spot or VWAP. The Master retains its existing live option-wall logic.
+        for name in ("nifty_bear", "sensex_bull", "last_bar_close_ep"):
+            if name in causal:
+                f[name] = causal[name]
+        spot = frame["spot"]
         side = "PE" if symbol == "NIFTY" else "CE"
         side_quotes = [(k[2], q) for k, q in quotes.items()
                        if k[:2] == (symbol, expiry) and k[3] == side]
@@ -313,9 +309,9 @@ class Trinity:
         if causal.get("last_bar_close_ep", 0) > ts:
             events.append(("REJECT", dict(f, engine=MASTER, decision="FUTURE_CAUSAL_BAR")))
             return
-        self.decide(state, events, f, (MASTER,))
+        self.decide(state, events, f, (MASTER,), cw)
 
-    def decide(self, state, events, f, engines):
+    def decide(self, state, events, f, engines, book):
         symbol, expiry = f["symbol"], f["expiry"]
         candidates = {sig[0]: sig for sig in signals(f)}
         for engine in engines:
@@ -326,9 +322,23 @@ class Trinity:
             engine, leg, side = sig
             strike = strike_for(engine, symbol, side, f["atm"])
             key = (symbol, expiry, strike, side)
-            f["lot_size"] = self.lots.get(key, 0)
-            events.append(("SIGNAL", dict(f, engine=engine, leg=leg, side=side, strike=strike)))
-            state.setdefault("pending", []).append((dict(f), sig))
+            candidate = dict(f, engine=engine, leg=leg, side=side, strike=strike,
+                             lot_size=self.lots.get(key, 0),
+                             signal_dedupe_key=signal_dedupe_key(f, sig))
+            duplicate = dedupe_reason(state, f, sig, f["signal_t"], include_pending=True)
+            if duplicate:
+                events.append(("DECISION", dict(candidate, decision=duplicate)))
+                continue
+            option = book.get((strike, side))
+            if not option:
+                events.append(("DECISION", dict(candidate, decision="CANDIDATE_QUOTE_STALE_OR_MISSING")))
+                continue
+            age = option["quote_age_seconds"]
+            candidate.update(option_quote_age_seconds=max(0.0, age),
+                             option_quote_age_signed_seconds=age,
+                             option_quote_t=option["quote_t"])
+            events.append(("SIGNAL", candidate))
+            state.setdefault("pending", []).append((dict(candidate), sig))
 
     def download(self, day, fmt):
         if not self.ledger:

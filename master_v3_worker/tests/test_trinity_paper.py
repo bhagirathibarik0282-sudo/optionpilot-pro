@@ -6,6 +6,7 @@ import sys
 import unittest
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 from trinity import (IST, PANIC, MWR, MASTER, PE, SX, admit, contracts,
                      initial, mark, reason, rollover, signals, strike_for)
@@ -168,6 +169,42 @@ class TrinityTests(unittest.TestCase):
             self.assertEqual(reason(p,self.t+1),why)
         self.assertEqual(reason(dict(engine=PANIC,leg=PANIC,entry_ask=100,bid=101,peak=101,
                                      entry_t=self.t), self.t+1200),"TIME_20M")
+
+    def test_dashboard_session_reopens_disconnected_trinity_feed(self):
+        import main
+
+        session = ("session", "user", "token")
+        for hour, recovered, expected_boots in ((9, False, 2), (9, True, 1), (1, False, 1)):
+            with self.subTest(hour=hour, recovered=recovered):
+                runtime = main.WorkerRuntime()
+                runtime.trinity = Mock()
+                socket = Mock()
+                runtime.kws = socket
+
+                def sleep(_interval):
+                    next_tick = timer.sleep.call_count
+                    if next_tick == 1 and recovered:
+                        runtime.connected = True
+                    if next_tick == 4:
+                        raise StopIteration
+
+                clock = Mock()
+                clock.now.return_value = datetime(2026, 12, 16, hour, 20, tzinfo=IST)
+                timer = Mock()
+                timer.monotonic.side_effect = (0, 60, 120, 180)
+                timer.sleep.side_effect = sleep
+                with (
+                    patch.object(main, "EXECUTION_MODE", "PAPER"),
+                    patch.object(main, "dashboard_session", return_value=("VERIFIED", session)),
+                    patch.object(main, "datetime", clock),
+                    patch.object(main, "time", timer),
+                    patch.object(runtime, "_boot_kite") as boot,
+                    self.assertRaises(StopIteration),
+                ):
+                    runtime.follow_dashboard_session()
+
+                self.assertEqual(boot.call_count, expected_boots)
+                self.assertEqual(socket.close.call_count, expected_boots - 1)
 
     def test_zero_order_path(self):
         root = Path(__file__).resolve().parents[1]

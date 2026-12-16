@@ -14,6 +14,12 @@ export interface H1ReplayRequest {
   scope: H1ReplayScope;
 }
 
+export interface H1ReplayArchiveRows {
+  market: Record<string, unknown>[];
+  options: Record<string, unknown>[];
+  chain: Record<string, unknown>[];
+}
+
 export interface H1ReplayMarkerGapEvidence {
   semantics: "RAW_NORMALIZED_TABLE_PRESENCE_WITHOUT_TRUTH_MARKER_JOIN";
   markerJoinBypassedForInspection: true;
@@ -259,7 +265,7 @@ export function canonicalReplayReadSql(canonicalPcrOnly=false,paired=false,appli
  * it is removed before any HTTP response, coverage calculation or evidence use.
  * Equal-time peers keep their input order; SQL never promised a peer tie order.
  */
-function orderCanonicalRows(rows:Record<string,unknown>[]){
+function orderCanonicalRows(rows:(Record<string,unknown> & { minute_bucket: unknown })[]){
   return rows.map(source=>{
     const {__h1_source_order_us,...row}=source;
     const ms=Date.parse(String(row.minute_bucket));
@@ -284,7 +290,7 @@ function markerCte(paired=false): string {
   )`;
 }
 
-export async function runH1ReplayHttp(request: H1ReplayRequest, canonicalPcrOnly = false): Promise<H1ReplayHttpResult> {
+export async function runH1ReplayHttp(request: H1ReplayRequest, canonicalPcrOnly = false, archive?: H1ReplayArchiveRows): Promise<H1ReplayHttpResult> {
   if (!dbIsConfigured()) {
     return {
       ok: false,
@@ -295,7 +301,7 @@ export async function runH1ReplayHttp(request: H1ReplayRequest, canonicalPcrOnly
     };
   }
 
-  return runH1ReplayRead(request, rows, canonicalPcrOnly);
+  return runH1ReplayRead(request, rows, canonicalPcrOnly, archive);
 }
 
 /** Two different sessions of the same index share only their archive scans.
@@ -338,8 +344,15 @@ export async function runH1ReplayPairHttp(requests:readonly [H1ReplayRequest,H1R
  * The injectable reader is used by tests, never accepted from an HTTP caller.
  * No result cache, source-time substitution, schema change or write authority.
  */
-export async function runH1ReplayRead(request: H1ReplayRequest, read: typeof rows, canonicalPcrOnly = false): Promise<H1ReplayHttpResult> {
+export async function runH1ReplayRead(request: H1ReplayRequest, read: typeof rows, canonicalPcrOnly = false, archive?: H1ReplayArchiveRows): Promise<H1ReplayHttpResult> {
   const params = [request.symbol, request.tradeDate, request.fromTime, request.toTime];
+  // Use PostgreSQL's existing column types and explicit public replay projection
+  // for both sources. Markers and canonical evidence always come from PostgreSQL.
+  const source = (table: "market_snapshot_1m" | "option_snapshot_1m" | "chain_state_1m", parameter: number) =>
+    archive ? `jsonb_populate_recordset(NULL::${table}, $${parameter}::jsonb)` : table;
+  const archivedMarket = archive ? JSON.stringify(archive.market) : null;
+  const archivedOptions = archive ? JSON.stringify(archive.options) : null;
+  const archivedChain = archive ? JSON.stringify(archive.chain) : null;
   const queryTimingsMs: Record<string, number> = {};
   const timedRows = async <T extends Record<string, unknown>>(label: string, sql: string, values: unknown[]): Promise<T[]> => {
     const started = performance.now();
@@ -370,10 +383,10 @@ export async function runH1ReplayRead(request: H1ReplayRequest, read: typeof row
           m.vwap, m.pdh, m.pdl, m.gap_percent,
           m.future_ltp, m.future_vwap, m.future_oi, m.future_oi_change, m.future_volume, m.future_basis,
           m.india_vix, m.india_vix_change, m.calculation_version
-        FROM market_snapshot_1m m
+        FROM ${source("market_snapshot_1m", 5)} m
         JOIN markers h ON h.symbol = m.symbol AND h.minute_bucket = m.minute_bucket
         WHERE m.symbol = $1 AND m.minute_bucket >= $3::timestamptz AND m.minute_bucket <= $4::timestamptz
-        ORDER BY m.minute_bucket ASC`, tableParams),
+        ORDER BY m.minute_bucket ASC`, archive ? [...tableParams, archivedMarket] : tableParams),
       normalized("chain", `${cte}
         SELECT
           c.symbol, c.minute_bucket, h.truth_verdict, c.created_at, h.created_at AS truth_marker_created_at,
@@ -383,10 +396,10 @@ export async function runH1ReplayRead(request: H1ReplayRequest, read: typeof row
           c.put_wall_strike, c.put_wall_oi, c.put_wall_strength, c.put_wall_distance, c.put_wall_migration,
           c.atm_iv, c.straddle_ltp, c.straddle_change,
           c.validation_status, c.calculation_version
-        FROM chain_state_1m c
+        FROM ${source("chain_state_1m", 5)} c
         JOIN markers h ON h.symbol = c.symbol AND h.minute_bucket = c.minute_bucket
         WHERE c.symbol = $1 AND c.minute_bucket >= $3::timestamptz AND c.minute_bucket <= $4::timestamptz
-        ORDER BY c.minute_bucket ASC, c.expiry ASC`, tableParams),
+        ORDER BY c.minute_bucket ASC, c.expiry ASC`, archive ? [...tableParams, archivedChain] : tableParams),
       normalized("options", `${cte}
         SELECT
           o.symbol, o.minute_bucket, h.truth_verdict, o.created_at, h.created_at AS truth_marker_created_at,
@@ -398,12 +411,13 @@ export async function runH1ReplayRead(request: H1ReplayRequest, read: typeof row
           o.day_high, o.day_low, o.pdh, o.pdl,
           o.quote_timestamp, o.quote_age_seconds,
           o.liquidity_status, o.validation_status, o.calculation_version
-        FROM option_snapshot_1m o
+        FROM ${source("option_snapshot_1m", 6)} o
         JOIN markers h ON h.symbol = o.symbol AND h.minute_bucket = o.minute_bucket
         WHERE o.symbol = $1 AND o.minute_bucket >= $3::timestamptz AND o.minute_bucket <= $4::timestamptz
           AND ($5::text = 'FULL' OR o.atm_offset BETWEEN -7 AND 7)
-        ORDER BY o.minute_bucket ASC, o.expiry ASC, o.strike ASC, o.option_type ASC`, [...tableParams, request.scope]),
-      timedRows<Record<string, unknown>>("canonical", canonicalReplayReadSql(canonicalPcrOnly,false,!canonicalPcrOnly), params),
+        ORDER BY o.minute_bucket ASC, o.expiry ASC, o.strike ASC, o.option_type ASC`,
+        archive ? [...tableParams, request.scope, archivedOptions] : [...tableParams, request.scope]),
+      timedRows<Record<string, unknown> & { minute_bucket: unknown }>("canonical", canonicalReplayReadSql(canonicalPcrOnly,false,!canonicalPcrOnly), params),
     ]);
 
     const canonical=canonicalPcrOnly?canonicalRows:orderCanonicalRows(canonicalRows);
@@ -414,27 +428,27 @@ export async function runH1ReplayRead(request: H1ReplayRequest, read: typeof row
     const rawGapRows = continuity.missingBuckets.length
       ? await timedRows<RawGapRow>("raw_gaps", `
         SELECT 'market'::text AS source, minute_bucket, COUNT(*)::bigint AS row_count
-        FROM market_snapshot_1m
+        FROM ${source("market_snapshot_1m", 5)} m
         WHERE symbol = $1
           AND minute_bucket >= (($2::date + $3::time) AT TIME ZONE 'Asia/Kolkata')
           AND minute_bucket <= (($2::date + $4::time) AT TIME ZONE 'Asia/Kolkata')
         GROUP BY minute_bucket
         UNION ALL
         SELECT 'option'::text AS source, minute_bucket, COUNT(*)::bigint AS row_count
-        FROM option_snapshot_1m
+        FROM ${source("option_snapshot_1m", 6)} o
         WHERE symbol = $1
           AND minute_bucket >= (($2::date + $3::time) AT TIME ZONE 'Asia/Kolkata')
           AND minute_bucket <= (($2::date + $4::time) AT TIME ZONE 'Asia/Kolkata')
         GROUP BY minute_bucket
         UNION ALL
         SELECT 'chain'::text AS source, minute_bucket, COUNT(*)::bigint AS row_count
-        FROM chain_state_1m
+        FROM ${source("chain_state_1m", 7)} c
         WHERE symbol = $1
           AND minute_bucket >= (($2::date + $3::time) AT TIME ZONE 'Asia/Kolkata')
           AND minute_bucket <= (($2::date + $4::time) AT TIME ZONE 'Asia/Kolkata')
         GROUP BY minute_bucket
         ORDER BY minute_bucket ASC
-      `, params)
+      `, archive ? [...params, archivedMarket, archivedOptions, archivedChain] : params)
       : [];
     if (!continuity.missingBuckets.length) queryTimingsMs.raw_gaps = 0;
     const markerGapEvidence = buildH1ReplayMarkerGapEvidence(continuity.missingBuckets, rawGapRows);

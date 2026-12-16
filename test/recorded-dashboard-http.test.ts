@@ -5,6 +5,29 @@ import { once } from 'node:events';
 import { createRecordedDashboardHandler } from '../recorded-dashboard-http.js';
 import { renderRecordedDashboard } from '../recorded-dashboard-view.js';
 
+test('recorded replay explicitly selects verified Drive rows, leaving PostgreSQL as the default',async t=>{
+ const archive={market:[],options:[],chain:[]},calls:any[][]=[];
+ let reads=0, missing=false;
+ const url=await serve(t,{
+  driveReplaySource:async()=>{reads++;if(missing)throw Error('DRIVE_EOD_RECEIPT_UNAVAILABLE');return archive;},
+  replay:async(...args:any[])=>{calls.push(args);return {ok:true,request:args[0],...archive,canonical:[]};},
+ });
+ const path=url+'/api/research/recorded-dashboard/replay?symbol=NIFTY&date=2026-09-03&from=09:35&to=09:38';
+ assert.equal((await fetch(path)).status,200);
+ assert.equal(reads,0);
+ assert.equal(calls[0].length,2);
+ const active=await fetch(path+'&source=drive');
+ assert.equal(active.status,200);
+ assert.equal((await active.json()).source,'DRIVE_EOD');
+ assert.equal(calls[1][2],archive);
+ missing=true;
+ assert.equal((await fetch(path+'&source=drive')).status,404);
+ assert.equal(calls.length,2);
+ assert.equal((await fetch(path+'&source=invalid')).status,400);
+ assert.equal(reads,2);
+ assert.match(renderRecordedDashboard(),/id="ar-source"/);
+});
+
 async function serve(t:any,dependencies:any={},shouldRun=false){
  const handler=createRecordedDashboardHandler(dependencies);
  const server=http.createServer(async(req,res)=>{if(!await handler(req,res,{shouldRun})){res.writeHead(404);res.end();}}).listen(0,'127.0.0.1');

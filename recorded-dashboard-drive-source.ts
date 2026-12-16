@@ -1,3 +1,4 @@
+import { VerifiedReplay } from './eod-replay-stream.js';
 import { dbQuerySafe } from "./db.js";
 import { downloadVerifiedEodArchive } from "./eod-drive-upload.js";
 import type { H1ReplayArchiveRows, H1ReplayRequest } from "./h1-replay-http.js";
@@ -12,7 +13,7 @@ export function createRecordedDashboardDriveSource(
 ) {
   // The recorded handler reads a day in short windows. Keep at most one verified
   // archive in memory so sequential windows do not redownload the same Drive file.
-  let cache: { key: string; expires: number; rows: Promise<H1ReplayArchiveRows> } | undefined;
+  let cache: { key: string; expires: number; rows: Promise<H1ReplayArchiveRows | VerifiedReplay> } | undefined;
 
   return async (request: H1ReplayRequest): Promise<H1ReplayArchiveRows> => {
     const result = await query<ArchiveReceipt>(`
@@ -28,6 +29,7 @@ export function createRecordedDashboardDriveSource(
     const key = `${request.tradeDate}|${receipt.drive_file_id}|${receipt.checksum_sha256}`;
     if (!cache || cache.key !== key || cache.expires <= Date.now()) {
       const rows = download(receipt.drive_file_id, receipt.checksum_sha256).then(raw => {
+        if (raw instanceof VerifiedReplay) return raw;
         const payload = raw as ArchiveRecord | null;
         if (!payload || payload.schemaVersion !== "EOD_ARCHIVE_V2" || payload.tradingDate !== request.tradeDate) {
           throw new Error("DRIVE_EOD_SCHEMA_OR_DATE_MISMATCH");
@@ -52,6 +54,7 @@ export function createRecordedDashboardDriveSource(
       if (cache === entry) cache = undefined;
       throw error;
     });
+    if (rows instanceof VerifiedReplay) return rows.read(request);
     const from = Date.parse(`${request.tradeDate}T${request.fromTime}:00+05:30`);
     const to = Date.parse(`${request.tradeDate}T${request.toTime}:00+05:30`);
     const inWindow = (row: ArchiveRecord) => {

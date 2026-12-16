@@ -401,3 +401,28 @@ test("Drive rows use the existing typed replay projection, PG markers, provenanc
   assert.deepEqual(gaps.values.slice(-3).map(value => JSON.parse(String(value))),
     [expectedArchive.market, expectedArchive.options, expectedArchive.chain]);
 });
+
+import { createHash } from "node:crypto";
+import { streamReplay } from "../eod-replay-stream.js";
+
+test("streamed Drive replay handles split UTF8, nested values and adjacent windows", async () => {
+  const value = { ...payload, candidates: [{x:['ଓଡ଼ିଆ', 'a,"}'] }], optionSnapshots: [
+    {...expectedArchive.options[0], text:'ଓଡ଼ିଆ ]}, " \\', nested: {arr:[1,2]}},
+    payload.optionSnapshots[1]
+  ] };
+  const buf=Buffer.from(JSON.stringify(value,null,2));
+  async function* pieces() { for(const b of buf) yield Buffer.from([b]); }
+  const digest=createHash("sha256").update(buf).digest("hex");
+  const parsed=await streamReplay(pieces(),digest);
+  assert.deepEqual(parsed.read(request),{...expectedArchive,options:[value.optionSnapshots[0]]});
+  assert.deepEqual(parsed.read({...request,fromTime:"09:39",toTime:"09:40"}).options,[value.optionSnapshots[1]]);
+  assert.throws(()=>parsed.read({...request,tradeDate:"2026-09-04"}),/SCHEMA_OR_DATE/);
+  await assert.rejects(streamReplay(pieces(),"0".repeat(64)),/CHECKSUM_MISMATCH/);
+});
+
+test("streaming rejects malformed or absent row arrays before serving data", async () => {
+  for(const raw of [JSON.stringify({...payload,optionSnapshots:null}),JSON.stringify({...payload,marketSnapshots:[null]}),JSON.stringify(payload).slice(0,-2)]) {
+    async function* parts(){yield Buffer.from(raw);}
+    await assert.rejects(streamReplay(parts(),createHash("sha256").update(raw).digest("hex")));
+  }
+});

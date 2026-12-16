@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 10
     services:
       postgres:
-        image: postgres:18
+        image: public.ecr.aws/docker/library/postgres:18
         env:
           POSTGRES_USER: cas_test
           POSTGRES_PASSWORD: cas_test

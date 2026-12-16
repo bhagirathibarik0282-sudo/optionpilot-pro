@@ -1,6 +1,8 @@
 """Deterministic PAPER strategy, shared by the audit worker and replay."""
 from datetime import datetime, timedelta
 from math import isfinite
+import json
+import os
 from config import IST
 
 PANIC = "ENG_A_PANIC_SKEW_1ITM"
@@ -86,7 +88,7 @@ def rollover(s, ts):
     if s["week"] != monday:
         s.update(week=monday, weekly=0., week_stop=False)
     if s["day"] != day.isoformat():
-        s.update(day=day.isoformat(), daily=0., day_stop=False, counts={}, stops={}, exits={}, entries={}, features={}, spot_samples={})
+        s.update(day=day.isoformat(), daily=0., day_stop=False, counts={}, stops={}, exits={}, entries={}, features={}, spot_samples={}, signal_dedupe={})
 
 
 def bid_ok(q, now):
@@ -100,6 +102,32 @@ def quote_ok(q, now):
                 and finite(q.get("ltp")) and q["ltp"] > 0)
 
 
+def signal_dedupe_key(f, signal):
+    engine, _, side = signal
+    return json.dumps([local(f["signal_t"]).date().isoformat(), engine, f["symbol"],
+                       f["expiry"], strike_for(engine, f["symbol"], side, f["atm"]), side],
+                      separators=(",", ":"))
+
+
+def dedupe_reason(s, f, signal, now, include_pending=False):
+    engine, _, _ = signal
+    symbol = f["symbol"]
+    if any(p["engine"] == engine and p["symbol"] == symbol
+           for p in s["positions"].values()):
+        return "DEDUPED_ACTIVE_POSITION"
+    if include_pending and any(pf["symbol"] == symbol and ps[0] == engine
+                               for pf, ps in s.get("pending", [])):
+        return "DEDUPED_PENDING"
+    key = signal_dedupe_key(f, signal)
+    last = s.get("signal_dedupe", {}).get(key)
+    cooldown = float(os.getenv("TRINITY_SIGNAL_COOLDOWN_SECONDS", "900"))
+    if not isfinite(cooldown) or cooldown < 0:
+        raise ValueError("invalid TRINITY_SIGNAL_COOLDOWN_SECONDS")
+    if last is not None and now - last < cooldown:
+        return "COOLDOWN_SKIP"
+    return None
+
+
 def admit(s, f, signal, q, now, gap):
     engine, leg, side = signal
     symbol = f["symbol"]
@@ -110,6 +138,9 @@ def admit(s, f, signal, q, now, gap):
         return "PAUSED"
     if local(now).date() != local(f["signal_t"]).date() or hm(now) >= 1515:
         return "SESSION"
+    duplicate = dedupe_reason(s, f, signal, now)
+    if duplicate:
+        return duplicate
     if not f["signal_t"] < now or not quote_ok(q, now) or min(q["ts"], q.get("received", q["ts"])) <= f["signal_t"]:
         return "QUOTE"
     if f.get("freshness") is not True or not finite(gap) or not 0 <= gap <= 180:
@@ -139,6 +170,9 @@ def admit(s, f, signal, q, now, gap):
              entry_quote_t=q["ts"], cost_inr=COST[symbol], forced=None,
              date_ist=s["day"], signal_ist=local(f["signal_t"]).isoformat(),
              entry_ist=local(now).isoformat(), latency_ms=round((now-f["signal_t"])*1000))
+    dedupe_key = signal_dedupe_key(f, signal)
+    p["signal_dedupe_key"] = dedupe_key
+    s.setdefault("signal_dedupe", {})[dedupe_key] = now
     s.setdefault("entries", {})[idx] = now
     s["positions"][key] = p
     s["counts"][idx] = s["counts"].get(idx, 0) + 1

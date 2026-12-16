@@ -157,10 +157,25 @@ class WorkerRuntime:
             self.session_status = "PAPER_REQUIRED"
             return
         active = None
+        disconnected_since = None
         while True:
             try:
                 status, session = dashboard_session()
-                if session is None or session[0] != active:
+                clock = datetime.now(IST)
+                minute = clock.hour * 60 + clock.minute
+                now = time.monotonic()
+                in_operating_hours = 8 * 60 + 45 <= minute < 16 * 60 + 15
+                same_session = session is not None and session[0] == active
+                if self.trinity and same_session and in_operating_hours and not self.connected:
+                    if disconnected_since is None:
+                        disconnected_since = now
+                else:
+                    disconnected_since = None
+                restart_feed = disconnected_since is not None and now - disconnected_since >= 120
+                if restart_feed:
+                    logger.warning("TRINITY Kite feed disconnected for two minutes; reopening WebSocket")
+                if not same_session or restart_feed:
+                    disconnected_since = None
                     if active is not None:
                         self.connected = False
                         ws, self.kws = self.kws, None

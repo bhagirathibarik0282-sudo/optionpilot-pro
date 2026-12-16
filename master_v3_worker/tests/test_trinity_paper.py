@@ -108,6 +108,9 @@ class TrinityTests(unittest.TestCase):
         sig = (MWR, "H2A_MAX1_AM", "CE")
         self.assertEqual(admit(self.state, self.f, sig, quote(self.t), self.t, 1), "OPEN")
         self.state["positions"].clear()
+        self.assertEqual(admit(self.state, self.f, sig, quote(self.t), self.t, 1), "COOLDOWN_SKIP")
+        self.t += 900
+        self.f["signal_t"] = self.t-1
         self.assertEqual(admit(self.state, self.f, sig, quote(self.t), self.t, 1), "MORNING_LIMIT")
         self.assertFalse(any(s[0] == MWR for s in signals(dict(self.f, signal_t=stamp(clock="11:00")))))
 

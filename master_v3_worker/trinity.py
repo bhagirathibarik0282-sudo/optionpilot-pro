@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 from math import isfinite
 import json
 import os
-from config import IST
+from config import IST, EXECUTION_MODE
 
 PANIC = "ENG_A_PANIC_SKEW_1ITM"
 MWR = "MWR_ATM"
@@ -88,7 +88,7 @@ def rollover(s, ts):
     if s["week"] != monday:
         s.update(week=monday, weekly=0., week_stop=False)
     if s["day"] != day.isoformat():
-        s.update(day=day.isoformat(), daily=0., day_stop=False, counts={}, stops={}, exits={}, entries={}, features={}, spot_samples={}, signal_dedupe={}, signal_seen={})
+        s.update(day=day.isoformat(), daily=0., day_stop=False, counts={}, stops={}, exits={}, entries={}, features={}, spot_samples={}, signal_dedupe={}, signal_seen={}, signal_bars={})
 
 
 def bid_ok(q, now):
@@ -109,6 +109,12 @@ def signal_dedupe_key(f, signal):
                       separators=(",", ":"))
 
 
+def signal_bar_key(f, signal):
+    return json.dumps([local(f["signal_t"]).date().isoformat(), signal[0], f["symbol"],
+                       f.get("bar_t", int(f["signal_t"]//60)*60)],
+                      separators=(",", ":"))
+
+
 def dedupe_reason(s, f, signal, now, include_pending=False):
     engine, _, _ = signal
     symbol = f["symbol"]
@@ -121,6 +127,8 @@ def dedupe_reason(s, f, signal, now, include_pending=False):
     key = signal_dedupe_key(f, signal)
     last = s.get("signal_dedupe", {}).get(key)
     if include_pending:
+        if signal_bar_key(f, signal) in s.get("signal_bars", {}):
+            return "DEDUPED_BAR"
         seen = s.get("signal_seen", {}).get(key)
         if seen is not None:
             last = seen if last is None else max(last, seen)
@@ -132,7 +140,7 @@ def dedupe_reason(s, f, signal, now, include_pending=False):
     return None
 
 
-def admit(s, f, signal, q, now, gap):
+def admit(s, f, signal, q, now, gap, *, recorder_paper=False):
     engine, leg, side = signal
     symbol = f["symbol"]
     idx = engine + "/" + symbol
@@ -145,7 +153,15 @@ def admit(s, f, signal, q, now, gap):
     duplicate = dedupe_reason(s, f, signal, now)
     if duplicate:
         return duplicate
-    if not f["signal_t"] < now or not quote_ok(q, now) or min(q["ts"], q.get("received", q["ts"])) <= f["signal_t"]:
+    if recorder_paper:
+        # Explicit virtual snapshot fill, never a live execution or a claimed
+        # post-signal exchange tick. Receipt must precede the signal cutoff.
+        if (EXECUTION_MODE != "PAPER" or now < f["signal_t"] or not quote_ok(q, now)
+                or not finite(q.get("received")) or q["received"] > f["signal_t"]
+                or not finite(q.get("quote_age_seconds")) or abs(q["quote_age_seconds"]) > 30):
+            return "QUOTE"
+    elif (not f["signal_t"] < now or not quote_ok(q, now)
+          or min(q["ts"], q.get("received", q["ts"])) <= f["signal_t"]):
         return "QUOTE"
     if f.get("freshness") is not True or not finite(gap) or not 0 <= gap <= 180:
         return "FEED"
@@ -176,6 +192,9 @@ def admit(s, f, signal, q, now, gap):
              entry_ist=local(now).isoformat(), latency_ms=round((now-f["signal_t"])*1000))
     dedupe_key = signal_dedupe_key(f, signal)
     p["signal_dedupe_key"] = dedupe_key
+    if recorder_paper:
+        p.update(execution_mode="PAPER", fill_source="option_snapshot_1m",
+                 simulated_fill=True, entry_quote_received=q["received"])
     s.setdefault("signal_dedupe", {})[dedupe_key] = now
     s.setdefault("entries", {})[idx] = now
     s["positions"][key] = p

@@ -32,6 +32,32 @@ function getPool(): InstanceType<typeof Pool> | null {
   return pool;
 }
 
+// Reserve a small pool only for H1 normalized writes. The dashboard/research
+// pool remains unchanged; no fallback to its congested queue is allowed.
+let recorderPool: InstanceType<typeof Pool> | null = null;
+function getRecorderPool(): InstanceType<typeof Pool> | null {
+  const url = process.env.DATABASE_URL?.trim();
+  if (!url) return null;
+  if (recorderPool) return recorderPool;
+  try {
+    const isLocal = /localhost|127\.0\.0\.1/.test(url);
+    recorderPool = new Pool({
+      connectionString: url,
+      max: 2,
+      connectionTimeoutMillis: 5000,
+      application_name: "optionpilot-h1-recorder",
+      ssl: isLocal ? undefined : { rejectUnauthorized: false },
+    });
+    recorderPool.on("error", (err: Error) => {
+      console.error("[DB] H1 recorder idle client error:", err.message);
+    });
+    return recorderPool;
+  } catch (err) {
+    console.error("[DB] H1 recorder pool construction failed:", err instanceof Error ? err.message : String(err));
+    return null;
+  }
+}
+
 export interface MarketSnapshot1mRow {
   symbol: string;
   minuteBucket: string;
@@ -366,8 +392,8 @@ export async function dbLoadRecent<T>(kind: string, limit: number, startupOnly =
   }
 }
 
-export async function dbUpsertMarketSnapshot1m(row: MarketSnapshot1mRow, requireWrite = false): Promise<void> {
-  const p = getPool();
+export async function dbUpsertMarketSnapshot1m(row: MarketSnapshot1mRow, requireWrite = false, recorderWrite = false): Promise<void> {
+  const p = recorderWrite ? getRecorderPool() : getPool();
   if (!p) {
     if (requireWrite) throw new Error('Market snapshot pool unavailable');
     return;
@@ -416,6 +442,7 @@ export async function dbUpsertMarketSnapshot1m(row: MarketSnapshot1mRow, require
     ]);
     if (requireWrite && result.rowCount !== 1) throw new Error('Market snapshot not written');
   } catch (err) {
+    if (recorderWrite) console.error("[DB] H1 market write diagnostic", { symbol: row.symbol, minute: row.minuteBucket, waiting: p.waitingCount, idle: p.idleCount, total: p.totalCount, reason: err instanceof Error ? err.message : String(err) });
     if (requireWrite) throw err;
     console.error("[DB] market_snapshot_1m upsert failed:", err instanceof Error ? err.message : err);
   }
@@ -503,9 +530,9 @@ export async function dbUpsertOptionSnapshot1m(row: OptionSnapshot1mRow): Promis
 }
 
 /** One short, atomic statement per bounded contract batch on the shared five-client pool. */
-export async function dbUpsertOptionSnapshots1m(rows: OptionSnapshot1mRow[]): Promise<{ written: number; failed: number }> {
+export async function dbUpsertOptionSnapshots1m(rows: OptionSnapshot1mRow[], recorderWrite = false): Promise<{ written: number; failed: number }> {
   if (!rows.length) return { written: 0, failed: 0 };
-  const pool = getPool();
+  const pool = recorderWrite ? getRecorderPool() : getPool();
   if (!pool) {
     console.error("[DB] option snapshot pool unavailable", { failed: rows.length });
     return { written: 0, failed: rows.length };
@@ -648,6 +675,7 @@ export async function dbUpsertOptionSnapshots1m(rows: OptionSnapshot1mRow[]): Pr
     } catch (error) {
       console.error("[DB] option snapshot batch failed", {
         minute, processed, written, reason: error instanceof Error ? error.message : String(error), failed: batch.length, unattempted: rows.length - end,
+        poolRole: recorderWrite ? 'H1_RECORDER' : 'SHARED', symbol: rows[processed].symbol,
         waiting: pool.waitingCount, idle: pool.idleCount, total: pool.totalCount,
       });
       return { written, failed: rows.length - processed };
@@ -732,8 +760,8 @@ export async function dbUpsertOptionSnapshot1mObservationalFill(row: OptionSnaps
   }
 }
 
-export async function dbUpsertChainState1m(row: ChainState1mRow): Promise<void> {
-  const p = getPool();
+export async function dbUpsertChainState1m(row: ChainState1mRow, recorderWrite = false): Promise<void> {
+  const p = recorderWrite ? getRecorderPool() : getPool();
   if (!p) return;
   try {
     // Both recorders share this exact symbol/expiry/minute identity. H1 lacks

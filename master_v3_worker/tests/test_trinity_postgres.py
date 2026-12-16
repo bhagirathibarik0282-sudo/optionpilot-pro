@@ -56,7 +56,7 @@ class LedgerTest(unittest.TestCase):
                 cur.execute("""CREATE TEMP TABLE option_snapshot_1m (
                     symbol text,minute_bucket timestamptz,snapshot_id text,expiry date,strike int,
                     option_type text,bid float,ask float,oi int,iv float,
-                    quote_age_seconds int,quote_timestamp timestamptz,recorded_at timestamptz)""")
+                    quote_age_seconds int,quote_timestamp timestamptz,recorded_at timestamptz,ltp float)""")
                 cur.execute("""CREATE TEMP TABLE chain_state_1m (
                     symbol text, minute_bucket timestamptz, expiry date,
                     full_chain_oi_pcr float, straddle_ltp float, created_at timestamptz)""")
@@ -70,7 +70,7 @@ class LedgerTest(unittest.TestCase):
                                        (following,23000+50*i,'CE'),(following,23000,'PE')]:
                         cur.execute("""INSERT INTO option_snapshot_1m VALUES
                             ('NIFTY',to_timestamp(%s),'snapshot',%s,%s,%s,
-                             99.9,100,50,13,-22,to_timestamp(%s),to_timestamp(%s))""",(ts-60,exp,k,side,ts+20,ts-2))
+                             99.9,100,50,13,-22,to_timestamp(%s),to_timestamp(%s),100)""",(ts-60,exp,k,side,ts+20,ts-2))
                     f=dict(date_ist=day.isoformat(),symbol='NIFTY',signal_t=ts)
                     if i == 0:
                         # An exchange timestamp alone is not receipt proof.
@@ -105,6 +105,9 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual((position['engine'],position['lot_size']),('MWR_ATM',65))
         self.assertTrue(position['nw_bull_shift'])
         self.assertEqual(position['latency_ms'],900)
+        self.assertEqual(position["fill_source"],"option_snapshot_1m")
+        self.assertEqual(sum(k=="PAPER_ORDER" for k,_ in events),1)
+        self.assertEqual(sum(k=="PAPER_FILL" for k,_ in events),1)
 
     def test_dec16_late_start_and_five_minute_burst_fixture(self):
         """Synthetic causal fixture matching reported times/contract, not production replay."""
@@ -136,20 +139,20 @@ class LedgerTest(unittest.TestCase):
                 cur.execute("""CREATE TEMP TABLE option_snapshot_1m (
                     symbol text,minute_bucket timestamptz,snapshot_id text,expiry date,strike int,
                     option_type text,bid float,ask float,oi int,iv float,
-                    quote_age_seconds int,quote_timestamp timestamptz,recorded_at timestamptz)""")
+                    quote_age_seconds int,quote_timestamp timestamptz,recorded_at timestamptz,ltp float)""")
                 cur.execute("""CREATE TEMP TABLE chain_state_1m (
                     symbol text,minute_bucket timestamptz,expiry date,
                     full_chain_oi_pcr float,straddle_ltp float,created_at timestamptz)""")
                 cur.execute("""INSERT INTO market_snapshot_1m
                     SELECT 'NIFTY',to_timestamp(t),NULL,NULL,
                            CASE WHEN t >= %s THEN 25684.25 ELSE 25720 END,
-                           25829.95,'TRUE',t::text,'H1_RUNTIME_BRIDGE_V1',to_timestamp(t+13.6)
+                           25829.95,'TRUE',t::text,'H1_RUNTIME_BRIDGE_V1',to_timestamp(t+13.65)
                     FROM generate_series(%s::bigint,%s::bigint,60) t""",
                     (int(burst-60),int(start),int(burst+3*60)))
                 cur.execute("""INSERT INTO option_snapshot_1m
                     SELECT 'NIFTY',m.minute_bucket,m.snapshot_id,b.exp,b.k,b.side,
                            99.9,100,b.oi,13,-19,m.minute_bucket+interval '79 seconds',
-                           m.minute_bucket+interval '53 seconds'
+                           m.minute_bucket+interval '53 seconds',100
                     FROM market_snapshot_1m m CROSS JOIN
                     (VALUES (%s::date,25700,'CE',100),(%s::date,25700,'PE',100),
                             (%s::date,25750,'PE',90),(%s::date,25600,'PE',200),
@@ -174,12 +177,13 @@ class LedgerTest(unittest.TestCase):
                     evaluations = [e for _,e in minute_events if e.get("engine") in (MASTER,PANIC,MWR)]
                     self.assertEqual({e["engine"] for e in evaluations},{MASTER,PANIC,MWR})
                     self.assertEqual(len({(e["spot"],e["vwap"]) for e in evaluations}),1)
+                    self.assertTrue(all(e["vwap"]==25829.95 for e in evaluations))
                     self.assertTrue(all(e["freshness"] for e in evaluations))
-                    self.assertAlmostEqual(f["market_quote_age_seconds"],53.2,places=4)
+                    self.assertAlmostEqual(f["market_quote_age_seconds"],53.15,places=4)
                     self.assertAlmostEqual(f["bar_close_lag_seconds"],6.8,places=4)
                     self.assertTrue(any(k=="CLOCK_SKEW_WARN" for k,_ in minute_events))
-                    runner.fill_pending(state,minute_events,{key:quote(now+1)},
-                                        {"NIFTY":(now+1,now-200)},now+1,set())
+                    runner.fill_pending(state,minute_events,{},
+                                        {"NIFTY":(now,now-200)},now,set())
                     events.extend(minute_events)
                     state = json.loads(json.dumps(state))
         entries = [e for k,e in events if k=="DECISION" and e.get("decision")=="OPEN"]
@@ -189,3 +193,7 @@ class LedgerTest(unittest.TestCase):
                          (MASTER,current.isoformat(),25750,"PE",65))
         self.assertEqual(local(entries[0]["entry_t"]).strftime("%H:%M"),"13:00")
         self.assertEqual(sum(e.get("decision")=="DEDUPED_ACTIVE_POSITION" for _,e in events),4)
+        self.assertEqual(sum(k=="SIGNAL" and e.get("engine")==MASTER for k,e in events),1)
+        self.assertEqual(sum(k=="PAPER_ORDER" for k,_ in events),1)
+        self.assertEqual(sum(k=="PAPER_FILL" for k,_ in events),1)
+        self.assertEqual(entries[0]["fill_source"],"option_snapshot_1m")

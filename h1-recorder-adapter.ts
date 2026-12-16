@@ -298,7 +298,7 @@ export async function recordH1Snapshot(request: H1RecordRequest): Promise<void> 
       calculationVersion: request.calculationVersion,
     };
 
-    await dbUpsertMarketSnapshot1m(marketRow, request.requireWrite);
+    await dbUpsertMarketSnapshot1m(marketRow, request.requireWrite, true);
     let savedOptionRows = 0;
 
     for (const expiry of market.expiries) {
@@ -369,7 +369,7 @@ export async function recordH1Snapshot(request: H1RecordRequest): Promise<void> 
         };
         optionRows.push(row);
       }
-      const batch = await dbUpsertOptionSnapshots1m(optionRows);
+      const batch = await dbUpsertOptionSnapshots1m(optionRows, true);
       savedOptionRows += batch.written;
       if (request.requireWrite && (batch.failed > 0 || batch.written !== optionRows.length)) {
         throw new Error('Early option snapshot batch incomplete');
@@ -419,7 +419,7 @@ export async function recordH1Snapshot(request: H1RecordRequest): Promise<void> 
         validationStatus: validationStatus(request.truthVerdict),
         calculationVersion: request.calculationVersion,
       };
-      await dbUpsertChainState1m(chainRow);
+      await dbUpsertChainState1m(chainRow, true);
     }
     if (request.requireWrite && savedOptionRows === 0) throw new Error('No early option rows written');
   } catch (err) {

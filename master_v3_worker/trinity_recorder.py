@@ -1,20 +1,15 @@
-"""Shared causal recorder frame and restart-only ch03/ch04 hydration.
-
-The legacy Master intraday VWAP proxy is the running arithmetic mean of
-observed index spots (an index has no traded volume). Build it from recorded
-closed bars, not a futures/archive VWAP or an independently sampled live tick.
-"""
+"""Shared recorder frame and restart-only ch03/ch04 hydration."""
 from trinity import finite, hm, local
 from trinity_features import observe, classify
 
-MARKET_MAX_AGE = 65.0
+MARKET_MAX_AGE = 70.0
 BAR_MAX_LAG = 10.0
 QUOTE_MAX_AGE = 30.0
 FEATURE_VERSION = "ch03-ch04-v1"
 
 
 def market_frame(row, now, bar):
-    spot, archive_vwap, fresh, exchange, recorded, backend, snapshot, version = row
+    spot, vwap, fresh, exchange, recorded, backend, snapshot, version = row
     close = bar + 60.0
     # The database receipt is necessary even when an exchange stamp exists.
     # A row written after the decision cutoff cannot be used retrospectively.
@@ -30,12 +25,12 @@ def market_frame(row, now, bar):
         age_ok = 0 <= age <= MARKET_MAX_AGE and now >= close and lag <= BAR_MAX_LAG
     else:
         age_ok = abs(age) <= QUOTE_MAX_AGE and now >= close and lag <= BAR_MAX_LAG
-    return dict(spot=spot, archive_vwap=archive_vwap, snapshot_id=snapshot,
+    return dict(spot=spot, vwap=vwap, vwap_source="market_snapshot_1m.vwap", snapshot_id=snapshot,
                 market_quote_t=observed,
                 market_quote_time_source="EXCHANGE" if exchange is not None else "RECORDER_WRITE",
                 market_quote_age_seconds=age, bar_close_lag_seconds=lag,
                 freshness=bool(fresh in (True, "TRUE") and age_ok and finite(spot)
-                               and spot > 0 and snapshot),
+                               and spot > 0 and finite(vwap) and vwap > 0 and snapshot),
                 freshness_checked=True)
 
 
@@ -53,7 +48,8 @@ def read_range(cur, symbol, start, end, current, following):
     if not frames:
         return []
     cur.execute("""SELECT o.minute_bucket, o.expiry, o.strike, o.option_type,
-                          o.bid,o.ask,o.oi,o.iv,o.quote_age_seconds,o.quote_timestamp
+                          o.bid,o.ask,o.oi,o.iv,o.quote_age_seconds,o.quote_timestamp,
+                          o.ltp,(to_jsonb(o)->>'recorded_at')::timestamptz
                    FROM option_snapshot_1m o JOIN market_snapshot_1m m
                      ON m.symbol=o.symbol AND m.minute_bucket=o.minute_bucket
                     AND m.snapshot_id=o.snapshot_id
@@ -65,13 +61,14 @@ def read_range(cur, symbol, start, end, current, following):
                          <= o.minute_bucket + interval '1 minute'
                    ORDER BY o.minute_bucket,o.strike,o.option_type""",
                 (symbol, start, end, current, following))
-    for bucket, exp, strike, side, bid, ask, oi, iv, age, stamp in cur.fetchall():
+    for bucket, exp, strike, side, bid, ask, oi, iv, age, stamp, ltp, received in cur.fetchall():
         t = bucket.timestamp()
         if t not in frames:
             continue
         book = frames[t][1 if exp == current else 2]
         book[strike, side.strip()] = dict(bid=bid, ask=ask, oi=oi, iv=iv,
-                                         quote_age_seconds=age, quote_t=stamp.timestamp())
+                                         quote_age_seconds=age, quote_t=stamp.timestamp(),
+                                         ltp=ltp, received=received.timestamp())
     return [(t, *parts) for t, parts in frames.items()]
 
 
@@ -86,8 +83,8 @@ def update_frame(memory, symbol, bar, market, cw, nw, now):
     total, count = memory.get("spot_samples", [0., 0])
     total, count = total + frame["spot"], count + 1
     memory["spot_samples"] = [total, count]
-    frame["vwap"] = total / count
-    frame["vwap_source"] = "RECORDER_CLOSED_SPOT_RUNNING_MEAN"
+    # Retain warmup state for diagnostics; the gate uses only the stored VWAP.
+    memory["last_vwap"] = frame["vwap"]
     features = observe(memory, symbol, bar, frame["spot"], cw, nw)
     if hm(bar) >= 945:
         regime = classify(memory.get("opening", []))

@@ -23,7 +23,7 @@ jobs:
     timeout-minutes: 15
     services:
       postgres:
-        image: postgres:16
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_USER: recorder_test
           POSTGRES_PASSWORD: recorder_test

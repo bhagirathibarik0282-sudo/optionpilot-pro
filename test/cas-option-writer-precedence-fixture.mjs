@@ -88,7 +88,7 @@ export function casOptionWriterPrecedenceSql(source = readFileSync(new URL('../d
     ...(source.includes('bid_qty BIGINT') ? [check("(SELECT bool_and(bid_qty = 11 AND ask_qty = 22) FROM cas_option_writer_test WHERE snapshot_id = 'batch')", 'batch lost verified depth')] : []),
     check("(SELECT count(*) = 2 FROM cas_option_writer_test WHERE snapshot_id = 'batch' AND recorded_at IS NOT NULL)", 'batch lost distinct contracts or H1 precedence'),
     check("(SELECT derived_oi_change = 250 AND derived_oi_change_gap_seconds = 60 FROM cas_option_writer_test WHERE snapshot_id = 'batch' AND strike = 23000)", 'batch lost prior OI'),
-    'ROLLBACK;', 
+    'ROLLBACK;',
     "SELECT 'CAS_OPTION_WRITER_6_CHECKS_PASS' AS result;",
   ].join('\n');
 }

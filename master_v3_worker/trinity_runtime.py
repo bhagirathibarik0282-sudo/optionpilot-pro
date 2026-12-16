@@ -161,7 +161,10 @@ class Trinity:
             if 1501 < hm(now) <= 1530:
                 for symbol, item in catalog.items():
                     if symbol in COST and item[2] == local(now).date() and eligible(symbol, (item[0]-item[2]).days):
-                        self.recover(cur, state, events, symbol, item, minute-60)
+                        memory = state.get("features", {}).get(symbol+"/"+item[0].isoformat(), {})
+                        if not memory.get("canonical_replay_v1") or memory.get("regime") in (
+                                None, "NO_OPEN_DATA", "OPENING_INCOMPLETE"):
+                            self.recover(cur, state, events, symbol, item, minute-60)
             if not 916 <= hm(now) <= 1501 or state.get("evaluated") == minute:
                 self.committed_minute = minute
                 return
@@ -262,6 +265,7 @@ class Trinity:
             events.append(("REJECT", dict(f, decision="MISSING_MARKET_MINUTE")))
             return
         f.update(frame)
+        f["regime"] = memory.get("regime")
         ages = [q["quote_age_seconds"] for q in (*cw.values(), *nw.values())]
         if ages and min(ages) < -5:
             warning = dict(f, decision="CLOCK_SKEW_WARN",
@@ -337,6 +341,7 @@ class Trinity:
             candidate.update(option_quote_age_seconds=max(0.0, age),
                              option_quote_age_signed_seconds=age,
                              option_quote_t=option["quote_t"])
+            state.setdefault("signal_seen", {})[candidate["signal_dedupe_key"]] = f["signal_t"]
             events.append(("SIGNAL", candidate))
             state.setdefault("pending", []).append((dict(candidate), sig))
 

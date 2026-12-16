@@ -6,7 +6,8 @@ import time
 from datetime import datetime
 from fastapi import Response
 from trinity import (COST, MASTER, MWR, PANIC, admit, hm, local,
-                     mark, quote_ok, signals, strike_for, dedupe_reason, signal_dedupe_key)
+                     mark, quote_ok, signals, strike_for, dedupe_reason, signal_dedupe_key,
+                     signal_bar_key)
 from trinity_store import Ledger
 from trinity_recorder import hydrate, read_range, update_frame
 from trinity import eligible
@@ -169,6 +170,9 @@ class Trinity:
                 self.committed_minute = minute
                 return
             if now - minute >= 30 or not rt.connected:
+                for symbol, item in catalog.items():
+                    if symbol in COST and item[2] == local(now).date() and eligible(symbol, (item[0]-item[2]).days):
+                        self.recover(cur, state, events, symbol, item, minute-60)
                 state["evaluated"] = minute
                 self.committed_minute = minute
                 events.append(("MISSED_MINUTE", dict(date_ist=state["day"], signal_ist=local(minute).isoformat(),
@@ -187,7 +191,7 @@ class Trinity:
                     events.append(("REJECT", dict(f, decision="NO_CURRENT_WEEK")))
             state["evaluated"] = minute
             self.committed_minute = minute
-            self.fill_pending(state, events, quotes, feed, now, missing)
+            self.fill_pending(state, events, quotes, feed, time.time(), missing)
             self.track(state)
 
     def track(self, state):
@@ -202,14 +206,15 @@ class Trinity:
             engine, leg, side = sig
             sym = f["symbol"]
             strike = strike_for(engine, sym, side, f["atm"])
-            q = quotes.get((sym, f["expiry"], strike, side))
+            snapshot_quote = f.pop("paper_snapshot_quote", None)
+            q = snapshot_quote if snapshot_quote is not None else quotes.get((sym, f["expiry"], strike, side))
             f["signal_dedupe_key"] = signal_dedupe_key(f, sig)
             duplicate = dedupe_reason(state, f, sig, now)
             if duplicate:
                 events.append(("DECISION", dict(f, engine=engine, leg=leg, side=side,
                                                 strike=strike, decision=duplicate)))
                 continue
-            if now < f["feature_minute"] + 60 and (not q or min(q["ts"], q.get("received", q["ts"])) <= f["signal_t"]):
+            if snapshot_quote is None and now < f["feature_minute"] + 60 and (not q or min(q["ts"], q.get("received", q["ts"])) <= f["signal_t"]):
                 state.setdefault("pending", []).append((f, sig))
                 continue
             last, broken = feed.get(sym, (None, None))
@@ -219,10 +224,18 @@ class Trinity:
             elif missing:
                 decision = "UNPRICED_PORTFOLIO"
             else:
-                decision = admit(state, f, sig, q, now, gap)
+                decision = admit(state, f, sig, q, now, gap,
+                                 recorder_paper=snapshot_quote is not None)
             record = dict(f, engine=engine, leg=leg, side=side, strike=strike, decision=decision)
             if decision == "OPEN":
                 record.update(state["positions"][f"{engine}/{sym}/{strike:g}"])
+                record.update(execution_mode="PAPER", simulated_fill=True)
+                if snapshot_quote is None:
+                    record["fill_source"] = "KITE_POST_SIGNAL_QUOTE"
+                order_id = f["signal_bar_key"] if "signal_bar_key" in f else signal_bar_key(f, sig)
+                record["paper_order_id"] = order_id
+                events.append(("PAPER_ORDER", dict(record, decision="PAPER_ORDER")))
+                events.append(("PAPER_FILL", dict(record, decision="PAPER_FILL", fill_price=record["entry_ask"])))
             events.append(("DECISION", record))
             if decision == "OPEN":
                 closed, missing = mark(state, quotes, now)
@@ -253,12 +266,12 @@ class Trinity:
             events.append(("DECISION", dict(f, decision="CONTRACT_INELIGIBLE")))
             return
         # Persisted memory is recovered before current-bar signal evaluation.
+        self.recover(cur, state, events, symbol, item, bar)
         rows = read_range(cur, symbol, bar, bar, current, following)
         if not rows:
             events.append(("REJECT", dict(f, decision="MISSING_MARKET_MINUTE")))
             return
         _, market, cw, nw = rows[0]
-        self.recover(cur, state, events, symbol, item, bar)
         memory = state.setdefault("features", {}).setdefault(symbol+"/"+expiry, {})
         frame, features = update_frame(memory, symbol, bar, market, cw, nw, now)
         if frame is None:
@@ -274,6 +287,9 @@ class Trinity:
             events.append(("CLOCK_SKEW_WARN", warning))
             log.warning("CLOCK_SKEW_WARN %s min_signed_age=%s", symbol, min(ages))
         if not frame["freshness"]:
+            log.warning("TRINITY market freshness reject %s market_quote_age_seconds=%s source=%s bar_close_lag_seconds=%s",
+                        symbol, frame["market_quote_age_seconds"], frame["market_quote_time_source"],
+                        frame["bar_close_lag_seconds"])
             for engine in (PANIC, MWR, MASTER):
                 events.append(("DECISION", dict(f, engine=engine, decision="FEED")))
             return
@@ -328,7 +344,8 @@ class Trinity:
             key = (symbol, expiry, strike, side)
             candidate = dict(f, engine=engine, leg=leg, side=side, strike=strike,
                              lot_size=self.lots.get(key, 0),
-                             signal_dedupe_key=signal_dedupe_key(f, sig))
+                             signal_dedupe_key=signal_dedupe_key(f, sig),
+                             signal_bar_key=signal_bar_key(f, sig))
             duplicate = dedupe_reason(state, f, sig, f["signal_t"], include_pending=True)
             if duplicate:
                 events.append(("DECISION", dict(candidate, decision=duplicate)))
@@ -341,9 +358,16 @@ class Trinity:
             candidate.update(option_quote_age_seconds=max(0.0, age),
                              option_quote_age_signed_seconds=age,
                              option_quote_t=option["quote_t"])
+            snapshot_quote = dict(ts=option["quote_t"], received=option["received"],
+                                  bid=option["bid"], ask=option["ask"], ltp=option["ltp"],
+                                  quote_age_seconds=age)
+            if not quote_ok(snapshot_quote, f["signal_t"]) or snapshot_quote["received"] > f["signal_t"]:
+                events.append(("DECISION", dict(candidate, decision="CANDIDATE_QUOTE_STALE_OR_MISSING")))
+                continue
             state.setdefault("signal_seen", {})[candidate["signal_dedupe_key"]] = f["signal_t"]
+            state.setdefault("signal_bars", {})[candidate["signal_bar_key"]] = True
             events.append(("SIGNAL", candidate))
-            state.setdefault("pending", []).append((dict(candidate), sig))
+            state.setdefault("pending", []).append((dict(candidate, paper_snapshot_quote=snapshot_quote), sig))
 
     def download(self, day, fmt):
         if not self.ledger:

@@ -20,7 +20,7 @@ def market_frame(row, now, bar):
     # A row written after the decision cutoff cannot be used retrospectively.
     if (recorded is None or recorded.timestamp() > close
             or (backend is not None and backend.timestamp() > recorded.timestamp())
-            or (exchange is None and version != "H1_RUNTIME_BRIDGE_V1")):
+            or (exchange is None and version not in ("H1_RUNTIME_BRIDGE_V1", "STORAGE_V3_PHASE1"))):
         return None
     observed = (exchange or recorded).timestamp()
     bound = (exchange or backend or recorded).timestamp()
@@ -67,7 +67,7 @@ def read_range(cur, symbol, start, end, current, following):
                 (symbol, start, end, current, following))
     for bucket, exp, strike, side, bid, ask, oi, iv, age, stamp in cur.fetchall():
         t = bucket.timestamp()
-        if t not in frames or abs(t + 60 - stamp.timestamp()) > QUOTE_MAX_AGE:
+        if t not in frames:
             continue
         book = frames[t][1 if exp == current else 2]
         book[strike, side.strip()] = dict(bid=bid, ask=ask, oi=oi, iv=iv,

@@ -1,0 +1,21 @@
+name: Recorder pool isolation CI
+on:
+  push:
+    branches: [fix/recorder-pool-isolation-20261216]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-audit --no-fund
+      - run: NODE_ENV=test node --import tsx --test test/recorder-db-pool-isolation.test.mjs
+      - run: npm run test:market-refresh-singleflight

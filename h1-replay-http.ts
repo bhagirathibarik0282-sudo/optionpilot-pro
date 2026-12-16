@@ -468,7 +468,7 @@ export async function runH1ReplayRead(request: H1ReplayRequest, read: typeof row
         WHERE o.symbol = $1 AND o.minute_bucket >= $3::timestamptz AND o.minute_bucket <= $4::timestamptz
           AND ($5::text = 'FULL' OR o.atm_offset BETWEEN -7 AND 7)
         ORDER BY o.minute_bucket ASC, o.expiry ASC, o.strike ASC, o.option_type ASC`, [...tableParams, request.scope, archive ? archivedOptions : request.tradeDate]),
-      timedRows<Record<string, unknown>>("canonical", canonicalReplayReadSql(canonicalPcrOnly,false,!canonicalPcrOnly), params),
+      timedRows<Record<string, unknown> & { minute_bucket: unknown }>("canonical", canonicalReplayReadSql(canonicalPcrOnly,false,!canonicalPcrOnly), params),
     ]);
 
     const canonical=canonicalPcrOnly?canonicalRows:orderCanonicalRows(canonicalRows);

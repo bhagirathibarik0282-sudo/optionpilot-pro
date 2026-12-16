@@ -1,3 +1,4 @@
+import { archiveLimit, streamReplay } from './eod-replay-stream.js';
 import { createHash, createSign } from "node:crypto";
 import { loadConnectedDriveRefreshToken } from "./drive-connected-session.js";
 
@@ -108,13 +109,13 @@ export function eodArchiveChecksum(payloadJson: string): string {
   return createHash("sha256").update(payloadJson, "utf8").digest("hex");
 }
 
-const maxReplayArchiveBytes = 32 * 1024 * 1024;
+
 
 export async function downloadVerifiedEodArchive(fileId: string, checksum: string): Promise<unknown> {
   if (!/^[A-Za-z0-9_-]+$/.test(fileId) || !/^[a-f0-9]{64}$/.test(checksum)) {
     throw new Error("DRIVE_EOD_RECEIPT_INVALID");
   }
-  const signal = AbortSignal.timeout(25_000);
+  const signal = AbortSignal.timeout(50_000);
   const token = await getDriveAccessToken(signal);
   const response = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, {
     headers: { authorization: `Bearer ${token}` },
@@ -123,22 +124,17 @@ export async function downloadVerifiedEodArchive(fileId: string, checksum: strin
   if (!response.ok || !response.body) throw new Error("DRIVE_EOD_READ_FAILED");
   const reader = response.body.getReader();
   try {
-    if (Number(response.headers.get("content-length")) > maxReplayArchiveBytes) {
+    if (Number(response.headers.get("content-length")) > archiveLimit) {
       throw new Error("DRIVE_EOD_ARCHIVE_TOO_LARGE");
     }
-    const hash = createHash("sha256");
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxReplayArchiveBytes) throw new Error("DRIVE_EOD_ARCHIVE_TOO_LARGE");
-      hash.update(value);
-      chunks.push(value);
+    async function* chunks() {
+      while (true) {
+        const part = await reader.read();
+        if (part.done) return;
+        yield part.value;
+      }
     }
-    if (hash.digest("hex") !== checksum) throw new Error("DRIVE_EOD_CHECKSUM_MISMATCH");
-    return JSON.parse(Buffer.concat(chunks, total).toString("utf8"));
+    return await streamReplay(chunks(), checksum);
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();

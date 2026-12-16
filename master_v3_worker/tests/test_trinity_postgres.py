@@ -169,7 +169,7 @@ class LedgerTest(unittest.TestCase):
                     minute_events = []
                     with patch("trinity_runtime.time.time",return_value=now):
                         runner.evaluate(cur,state,minute_events,live,
-                                        dict(nifty_bear="CAUSAL_FALL",last_bar_close_ep=ts),
+                                        dict(nifty_bear="CAUSAL_FALL" if ts >= burst else None,last_bar_close_ep=ts),
                                         item,f,now,{})
                     if ts == startup:
                         self.assertEqual(state["features"]["NIFTY/2026-12-22"]["regime"],

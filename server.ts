@@ -25,6 +25,7 @@ import { dbInit, dbInsert, dbLoadRecent, dbIsConfigured } from "./db.js";
 import { startCasClosingMemoryRuntime } from "./cas-closing-memory-runtime.js";
 import { ensureH1DerivedSchema } from "./h1-derived-db.js";
 import { recordH1FromRuntimeSnapshot } from "./h1-runtime-bridge.js";
+import { createIndependentRecorder } from "./h1-independent-recorder.js";
 import { captureH1OptionReceipt, captureH1SpotReceipt, hasH1ReceiptClockPilot, linkH1ReceiptClockPilot, sealH1ReceiptClockPilot, startH1ReceiptClockPilot } from "./h1-receipt-clock-shadow.js";
 import { collectH1LiveSelectorDecisions } from "./h1-live-selector-registry.js";
 import { persistKiteAuthoritySession, resolveKiteAuthoritySession, getKiteAuthorityPublicStatus, kiteSessionIdMatchesFingerprint, type KiteAuthorityResolvedSession } from "./kite-session-authority.js";
@@ -2097,7 +2098,7 @@ function computeSnapshotStatus(indexSnaps: Array<RecorderIndexSnapshot | null>):
   return "LIVE";
 }
 
-async function captureRecorderSnapshot(reason: string, observationOnly = false): Promise<void> {
+async function captureRecorderSnapshot(reason: string, observationOnly = false, independentCutoffMs?: number): Promise<void> {
   try {
     const today = indiaTradingDate();
     if (recorderSession.tradingDate !== today) {
@@ -2143,7 +2144,17 @@ async function captureRecorderSnapshot(reason: string, observationOnly = false):
       return;
     }
 
-    const snapshot = await refreshMarketSnapshot(activeSession);
+    const independent = observationOnly && independentCutoffMs !== undefined
+      ? createIndependentRecorder<IndexMetrics>(independentCutoffMs, async market => {
+          const truth = computeTruthReport(market);
+          if (truth.overallVerdict !== "TRUE") return false;
+          const result = await recordH1FromRuntimeSnapshot(
+            { [market.symbol]: market }, { [market.symbol]: truth }, undefined, undefined, true,
+          );
+          return result.attempted === 1;
+        })
+      : undefined;
+    const snapshot = await refreshMarketSnapshot(activeSession, independent?.observe);
 
     // V2 Module 8: capture tiny cross-expiry OI summaries from this already-fetched
     // 3-minute market snapshot. No extra broker request and no Recorder schema change.
@@ -2182,7 +2193,11 @@ async function captureRecorderSnapshot(reason: string, observationOnly = false):
     if (observationOnly) {
       // Intermediate-minute and closing observations reuse market-data refresh/storage.
       // Return before selector marking, journal, shadow outcomes and Telegram.
-      await recordH1FromRuntimeSnapshot(snapshot, h1TruthBySymbol);
+      const completed = await independent?.completed();
+      const remaining = completed?.size
+        ? Object.fromEntries(Object.entries(snapshot).filter(([symbol]) => !completed.has(symbol)))
+        : snapshot;
+      await recordH1FromRuntimeSnapshot(remaining, h1TruthBySymbol);
       return;
     }
     await (() => {
@@ -4512,6 +4527,7 @@ async function runTelegramAlertCycle(session: KiteSession): Promise<void> {
 
 let lastRecorderSlot = -1;
 let recorderCaptureInFlight = false;
+const independentRecorderPilot = process.env.OPTIONPILOT_INDEPENDENT_RECORDER_PILOT === "true";
 setInterval(async () => {
   const now = new Date();
   const closing = isClosingObservationAt(now);
@@ -4523,14 +4539,19 @@ setInterval(async () => {
   // Archive every observed minute. Keep existing business/Telegram processing
   // on its three-minute grid; intermediate minutes use the storage-only path.
   const observationOnly = closing || minutesSinceMidnight % 3 !== 0;
+  const pilotMinute = independentRecorderPilot && observationOnly && !closing;
+  if (pilotMinute && now.getUTCSeconds() < 31) return;
+  const independentCutoffMs = pilotMinute ? (slot + 1) * 60_000 : undefined;
   lastRecorderSlot = slot;
   recorderCaptureInFlight = true;
   try {
-    await captureRecorderSnapshot(closing ? "CLOSING_OBSERVATION_1MIN" : observationOnly ? "SCHEDULED_1MIN_ARCHIVE" : "SCHEDULED_3MIN", observationOnly);
+    const reason = closing ? "CLOSING_OBSERVATION_1MIN" : observationOnly ? "SCHEDULED_1MIN_ARCHIVE" : "SCHEDULED_3MIN";
+    if (independentCutoffMs === undefined) await captureRecorderSnapshot(reason, observationOnly);
+    else await captureRecorderSnapshot(reason, observationOnly, independentCutoffMs);
   } finally {
     recorderCaptureInFlight = false;
   }
-}, 30 * 1000); // At most one capture per actual minute; missed minutes stay missing.
+}, independentRecorderPilot ? 1_000 : 30_000); // At most one capture per minute.
 
 // Telegram Market Snapshot fast cycle (2026-08-18, user-requested): a
 // separate Telegram 1-minute cadence from the archive recorder
@@ -7058,7 +7079,8 @@ app.get("/health", (c) =>
 );
 
 async function refreshMarketSnapshot(
-  session: KiteSession
+  session: KiteSession,
+  onIndexReady?: (market: IndexMetrics) => void,
 ): Promise<Record<string, IndexMetrics>> {
   if (session.refreshPromise) return session.refreshPromise;
 
@@ -7067,11 +7089,16 @@ async function refreshMarketSnapshot(
     const sharedResults = await marketRefreshSingleFlight.run(
       marketAuthorityKey(session.accessToken),
       async () => {
-        const collected = await Promise.all([
-          fetchIndexData(session.accessToken, "NIFTY"),
-          fetchIndexData(session.accessToken, "BANKNIFTY"),
-          fetchIndexData(session.accessToken, "SENSEX"),
-        ]);
+        const collected = await Promise.all(
+          (["NIFTY", "BANKNIFTY", "SENSEX"] as const).map(async symbol => {
+            const market = await fetchIndexData(session.accessToken, symbol);
+            if (onIndexReady && symbol !== "BANKNIFTY") {
+              sealH1ReceiptClockPilot(market, new Date().toISOString());
+              onIndexReady(market);
+            }
+            return market;
+          }),
+        );
         const readyAt = new Date().toISOString();
         for (const market of collected) sealH1ReceiptClockPilot(market, readyAt);
         return collected;

@@ -191,6 +191,7 @@ export async function recordH1FromRuntimeSnapshot(
   runtimeTruth: unknown,
   calculationVersion = H1_RUNTIME_BRIDGE_VERSION,
   runtimeCandidateDecisions?: unknown,
+  requireWrite = false,
 ): Promise<{ attempted: number; skipped: number }> {
   const markets = collectMarkets(runtimeSnapshot);
   const binding = bindH1ForwardCandidateDecisions(runtimeCandidateDecisions);
@@ -271,6 +272,7 @@ export async function recordH1FromRuntimeSnapshot(
       calculationVersion,
       now: recordNow,
       candidateKeys: symbolCandidateKeys,
+      ...(requireWrite ? { requireWrite } : {}),
     });
 
     await dbInsert("H1_TRUTH_MARKER", {

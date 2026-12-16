@@ -15,7 +15,7 @@ ${showShadowOffHours?'<section id="ar-bnf-shadow" class="notice" role="status" a
 
 
 
-<section class="panel"><div class="controls"><label>Index <select id="ar-index"><option>NIFTY</option><option>SENSEX</option><option>BANKNIFTY</option></select></label><button id="ar-latest">Latest saved data</button><button id="ar-last1">▶ 1 day</button><button id="ar-last3">▶ Last 3 days</button><button id="ar-last5">▶ Last 5 days</button><button id="ar-all">▶ All recorded days</button></div><details><summary>Choose individual recorded days</summary><label for="ar-dates">Select dates; then Replay selected</label><select id="ar-dates" multiple size="5" aria-label="Recorded days"></select><button id="ar-selected" class="primary">▶ Replay selected</button></details><p id="queue">Loading recorded dates…</p><p id="progress" class="note" role="status"></p><p id="error" role="alert"></p></section>
+<section class="panel"><div class="controls"><label>Index <select id="ar-index"><option>NIFTY</option><option>SENSEX</option><option>BANKNIFTY</option></select></label><label>Source <select id="ar-source"><option value="postgres">PostgreSQL</option><option value="drive">Verified Drive archive</option></select></label><button id="ar-latest">Latest saved data</button><button id="ar-last1">▶ 1 day</button><button id="ar-last3">▶ Last 3 days</button><button id="ar-last5">▶ Last 5 days</button><button id="ar-all">▶ All recorded days</button></div><details><summary>Choose individual recorded days</summary><label for="ar-dates">Select dates; then Replay selected</label><select id="ar-dates" multiple size="5" aria-label="Recorded days"></select><button id="ar-selected" class="primary">▶ Replay selected</button></details><p id="queue">Loading recorded dates…</p><p id="progress" class="note" role="status"></p><p id="error" role="alert"></p></section>
 <section class="panel"><div class="controls"><button id="ar-play" class="primary" disabled>▶ Play</button><button id="ar-prev" disabled>← Record</button><button id="ar-next" disabled>Record →</button><button id="ar-reset" disabled>Reset day</button><label>Speed <select id="ar-speed"><option value="1">1×</option><option value="5">5×</option><option value="10">10×</option></select></label></div><input type="range" id="ar-seek" min="0" max="0" value="0" disabled aria-label="Replay recorded time"><label class="ar-evidence-mode-field">Evidence mode <select id="ar-evidence-mode"><option value="RETROSPECTIVE">Historical review</option><option value="AS_OF">As-of replay</option></select></label><p id="ar-evidence-mode-note" class="note">Historical review uses saved minute labels, not evidence availability at decision time.</p><p id="clock">No saved session loaded</p><p id="ar-coverage" class="note"></p></section>
 <section class="panel" id="ar-sixty"><h2>60-point option premium finder · recorded observations</h2><p class="note">Selected index · CE and PE · exact expiry and strike · observed same-day moves of ₹60+. Only archived ATM ±7 strikes; missing minutes and OHLC are not inferred. BANKNIFTY monthly = research only.</p><div class="controls"><button type="button" id="ar-60-week">Find this week</button><button type="button" id="ar-60-all">Find all recorded days</button><button type="button" id="ar-60-cancel" disabled>Cancel scan</button><label>Scan indices <select id="ar-60-index"><option value="CURRENT">Selected index</option><option value="ALL">All 3 indices</option></select></label><label>Side <select id="ar-60-side"><option value="BOTH">Both</option><option>CE</option><option>PE</option></select></label><label>Movement <select id="ar-60-direction"><option value="BOTH">Rise + fall</option><option value="RISE">Rise ≥₹60</option><option value="FALL">Fall ≥₹60</option></select></label></div><p id="ar-60-status" class="note" role="status" aria-live="polite">Choose a scan. This week uses trading dates in the current IST calendar week.</p><p id="ar-60-coverage" class="note"></p><div id="ar-60-results" class="scroll" aria-live="polite"></div><div class="controls"><button type="button" id="ar-60-prev" disabled>← Previous</button><span id="ar-60-pages" class="note"></span><button type="button" id="ar-60-next" disabled>Next →</button></div></section>
 <section class="panel"><h2>Spot · Futures · Positioning</h2><div id="ar-metrics" class="metrics"></div><div class="controls"><label>Contract <select id="ar-contract-mode"><option value="SESSION">Session ATM · reset each day</option><option value="PINNED">Same contract across days</option></select></label><label>Expiry <select id="ar-expiry" aria-label="Pinned exact expiry"></select></label><label>Strike <select id="ar-strike" aria-label="Pinned CE and PE strike"></select></label><button id="ar-atm">Pin ATM at cursor</button></div><p id="ar-contract" class="note"></p><div id="ar-charts"></div></section>
@@ -54,17 +54,20 @@ export function installRecordedDashboard(){
   catch(error:any){if(combined.aborted)throw new Error(signal?.aborted?'Playback cancelled.':'Saved-data request timed out. Retry this day.');throw error;}
   finally{clearTimeout(id);}
  }
- async function load(date:string,signal:AbortSignal,index=symbol){
+ async function load(date:string,signal:AbortSignal,index=symbol,source='postgres'){
   const parts:any[]=[],end=standardIndexObservationClose(date),minute=(v:string)=>Number(v.slice(0,2))*60+Number(v.slice(3)),text=(n:number)=>String(Math.floor(n/60)).padStart(2,'0')+':'+String(n%60).padStart(2,'0');
   const total=Math.ceil((minute(end)-555)/60);
   for(let start=555,part=0;start<minute(end);start+=60){
    if(signal.aborted)throw new Error('Playback cancelled.');
    $('progress').textContent='Loading '+index+' · '+date+' · '+(++part)+' / '+total+' saved windows…';
    const query=new URLSearchParams({symbol:index,date,from:text(start),to:text(Math.min(start+60,minute(end)))});
-   parts.push(await json('/api/research/recorded-dashboard/replay?'+query,signal));
+   if(source==='drive')query.set('source','drive');
+   const response=await json('/api/research/recorded-dashboard/replay?'+query,signal);
+   if(source==='drive'&&response.source!=='DRIVE_EOD')throw new Error('Drive archive source was not verified.');
+   parts.push(response);
   }
   const merged=mergeRecordedParts(parts);
-  $('progress').textContent='Loaded '+date+' · '+merged.market.length+' market / '+merged.options.length+' option / '+merged.chain.length+' chain rows.';
+  $('progress').textContent='Loaded '+date+' · '+(source==='drive'?'Drive archive · ':'')+merged.market.length+' market / '+merged.options.length+' option / '+merged.chain.length+' chain rows.';
   return recordedSession(merged,index,date);
  }
  function pin(frame:any,force=false){
@@ -212,7 +215,7 @@ export function installRecordedDashboard(){
   if(rows.length!==1||number(rows[0].ltp)===null||rows[0].ltp<=0)return;
   controller.pause();evidenceEvent('optionpilot:rag-selection',{symbol,date:frame.date,expiry,strike:k,side,time:new Date(Date.parse(frame.at)+19800000).toISOString().slice(11,16),lookback:3});
  };
- controller=createRecordedPlayback({load,render,setTimeout:(fn:any,ms:number)=>setTimeout(fn,ms),clearTimeout:(id:any)=>clearTimeout(id)});
+ controller=createRecordedPlayback({load:(date,signal)=>load(date,signal,symbol,$('ar-source').value),render,setTimeout:(fn:any,ms:number)=>setTimeout(fn,ms),clearTimeout:(id:any)=>clearTimeout(id)});
  async function start(days:string[],play=true){stopScan();const version=++requestVersion;await controller.start(days,play);if(version===requestVersion&&!play){const state=controller.snapshot();if(state.session?.timeline.length){const optionTimes=new Set(state.session.options.map((r:any)=>r.minute_bucket));let index=state.session.timeline.length-1;for(let i=index;i>=0;i--)if(optionTimes.has(state.session.timeline[i])){index=i;break;}controller.seek(index);}}}
 
  const stopScan=(clear=false)=>{
@@ -296,6 +299,7 @@ export function installRecordedDashboard(){
  };
  for(const count of [1,3,5])$('ar-last'+count).onclick=()=>void start(dates.slice(-count));
  $('ar-all').onclick=()=>void start(dates);$('ar-selected').onclick=()=>void start(Array.from($('ar-dates').selectedOptions).map((o:any)=>o.value));$('ar-latest').onclick=()=>void start(dates.slice(-1),false);
+ $('ar-source').onchange=()=>{controller.pause();const date=controller.snapshot().session?.date;void start(date?[date]:dates.slice(-1),false);};
  $('ar-evidence-mode').onchange=()=>{stopScan();controller.pause();};
  $('ar-minute-history').ontoggle=()=>renderMinuteHistory(latest||controller.snapshot());
  $('ar-minute-table').onclick=(event:any)=>{

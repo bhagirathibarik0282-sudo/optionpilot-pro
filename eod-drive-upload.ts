@@ -28,7 +28,7 @@ function firstEnv(...names: string[]): string | null {
   return null;
 }
 
-async function getOAuthAccessToken(): Promise<string> {
+async function getOAuthAccessToken(signal?: AbortSignal): Promise<string> {
   const clientId = firstEnv("GOOGLE_CLIENT_ID", "GOOGLE_DRIVE_CLIENT_ID");
   const clientSecret = firstEnv("GOOGLE_CLIENT_SECRET", "GOOGLE_DRIVE_CLIENT_SECRET");
   const refreshToken = clientId && clientSecret ? await loadConnectedDriveRefreshToken(clientId, clientSecret) ?? firstEnv("GOOGLE_REFRESH_TOKEN", "GOOGLE_DRIVE_REFRESH_TOKEN") : null;
@@ -36,6 +36,7 @@ async function getOAuthAccessToken(): Promise<string> {
 
   const response = await fetch("https://oauth2.googleapis.com/token", {
     method: "POST",
+    signal,
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
       client_id: clientId,
@@ -51,7 +52,7 @@ async function getOAuthAccessToken(): Promise<string> {
   return json.access_token;
 }
 
-async function getServiceAccountAccessToken(): Promise<string> {
+async function getServiceAccountAccessToken(signal?: AbortSignal): Promise<string> {
   const clientEmail = requiredEnv("GOOGLE_DRIVE_SERVICE_ACCOUNT_EMAIL");
   const privateKey = requiredEnv("GOOGLE_DRIVE_SERVICE_ACCOUNT_PRIVATE_KEY").replace(/\\n/g, "\n");
   const now = Math.floor(Date.now() / 1000);
@@ -75,6 +76,7 @@ async function getServiceAccountAccessToken(): Promise<string> {
   });
   const response = await fetch("https://oauth2.googleapis.com/token", {
     method: "POST",
+    signal,
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body,
   });
@@ -85,25 +87,62 @@ async function getServiceAccountAccessToken(): Promise<string> {
   return json.access_token;
 }
 
-async function getDriveAccessToken(): Promise<string> {
+async function getDriveAccessToken(signal?: AbortSignal): Promise<string> {
   const hasOAuth = Boolean(
     firstEnv("GOOGLE_CLIENT_ID", "GOOGLE_DRIVE_CLIENT_ID") &&
     firstEnv("GOOGLE_CLIENT_SECRET", "GOOGLE_DRIVE_CLIENT_SECRET") &&
     (firstEnv("GOOGLE_REFRESH_TOKEN", "GOOGLE_DRIVE_REFRESH_TOKEN") || process.env.DATABASE_URL?.trim())
   );
-  if (hasOAuth) return getOAuthAccessToken();
+  if (hasOAuth) return getOAuthAccessToken(signal);
 
   const hasServiceAccount = Boolean(
     process.env.GOOGLE_DRIVE_SERVICE_ACCOUNT_EMAIL?.trim() &&
     process.env.GOOGLE_DRIVE_SERVICE_ACCOUNT_PRIVATE_KEY?.trim()
   );
-  if (hasServiceAccount) return getServiceAccountAccessToken();
+  if (hasServiceAccount) return getServiceAccountAccessToken(signal);
 
   throw new Error("GOOGLE_DRIVE_AUTH_NOT_CONFIGURED");
 }
 
 export function eodArchiveChecksum(payloadJson: string): string {
   return createHash("sha256").update(payloadJson, "utf8").digest("hex");
+}
+
+const maxReplayArchiveBytes = 32 * 1024 * 1024;
+
+export async function downloadVerifiedEodArchive(fileId: string, checksum: string): Promise<unknown> {
+  if (!/^[A-Za-z0-9_-]+$/.test(fileId) || !/^[a-f0-9]{64}$/.test(checksum)) {
+    throw new Error("DRIVE_EOD_RECEIPT_INVALID");
+  }
+  const signal = AbortSignal.timeout(25_000);
+  const token = await getDriveAccessToken(signal);
+  const response = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, {
+    headers: { authorization: `Bearer ${token}` },
+    signal,
+  });
+  if (!response.ok || !response.body) throw new Error("DRIVE_EOD_READ_FAILED");
+  const reader = response.body.getReader();
+  try {
+    if (Number(response.headers.get("content-length")) > maxReplayArchiveBytes) {
+      throw new Error("DRIVE_EOD_ARCHIVE_TOO_LARGE");
+    }
+    const hash = createHash("sha256");
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxReplayArchiveBytes) throw new Error("DRIVE_EOD_ARCHIVE_TOO_LARGE");
+      hash.update(value);
+      chunks.push(value);
+    }
+    if (hash.digest("hex") !== checksum) throw new Error("DRIVE_EOD_CHECKSUM_MISMATCH");
+    return JSON.parse(Buffer.concat(chunks, total).toString("utf8"));
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 function md5(payloadJson: string): string {

@@ -11,6 +11,7 @@ import { getIntradayObservationMemory } from './intraday-observation-memory-runt
 import { runFiiDiiProductionReadinessHttp } from './canonical-fii-dii-production-readiness-http.js';
 import { renderBusinessDashboardV1Html, resolveRecordedFullPcr, resolveRecordedOptionPdc } from './business-dashboard-v1-view.js';
 import { renderRecordedDashboard } from './recorded-dashboard-view.js';
+import { createRecordedDashboardDriveSource } from './recorded-dashboard-drive-source.js';
 import {renderBnfShadowPage} from './bnf-shadow-page.js';
 import { readBnfShadowDaywise,withBnfShadowDailyStatus } from './bnf-shadow-daywise.js';
 import {bnfIstDay,validBnfHealthDate,readBnfShadowHealth} from './bnf-shadow-health.js';
@@ -21,6 +22,7 @@ import {timingSafeEqual} from 'node:crypto';
 /** Narrow supervisor entry: SELECT-only archive readers. Never import server/runtime/router. */
 export function createRecordedDashboardHandler(dependencies:any={}) {
  const dates=dependencies.dates||listH1TheoryRecordedDates, replay=dependencies.replay||runH1ReplayHttp;
+ const driveReplaySource=dependencies.driveReplaySource||createRecordedDashboardDriveSource();
  const ragEvidence=dependencies.ragEvidence||readRagEventEvidence,ragHistory=dependencies.ragHistory||readSameDteHistory;
  const daywise=dependencies.daywise||readBnfShadowDaywise,timeline=dependencies.timeline||readBnfShadowTimeline;
  const oiHistory=dependencies.oiHistory||((date:string)=>readDashboardWatchOi(date,dbQuerySafe));
@@ -101,11 +103,25 @@ export function createRecordedDashboardHandler(dependencies:any={}) {
    const max=unifiedRoute&&parsed.value.scope==='CORE'?120:60;
    if(minutes(parsed.value.toTime)-minutes(parsed.value.fromTime)>max)return send(400,{ok:false,error:'MAX_ARCHIVE_WINDOW_'+max+'_MINUTES'});
    if(unifiedRoute&&(url.searchParams.get('format')!=='compact'||url.searchParams.get('canonical')!=='pcr-provenance'))return send(400,{ok:false,error:'COMPACT_PCR_PROVENANCE_REQUIRED'});
-   const result=await replay(parsed.value,true);
+   const source=url.searchParams.get('source');
+   if(source!==null&&(source!=='drive'||!replayRoute))return send(400,{ok:false,error:'INVALID_REPLAY_SOURCE'});
+   let result;
+   if(source==='drive'){
+    let archive;
+    try{archive=await driveReplaySource(parsed.value);}
+    catch(error){
+     const reason=error instanceof Error?error.message:'';
+     const archiveError= /^DRIVE_EOD_(?:RECEIPT_UNAVAILABLE|ARCHIVE_TOO_LARGE|CHECKSUM_MISMATCH|SCHEMA_OR_DATE_MISMATCH|ROWS_INVALID)$/.test(reason)
+      ?reason:'DRIVE_EOD_UNAVAILABLE';
+     return send(archiveError==='DRIVE_EOD_RECEIPT_UNAVAILABLE'?404:503,{ok:false,error:archiveError,source:'DRIVE_EOD'});
+    }
+    result=await replay(parsed.value,true,archive);
+   }else result=await replay(parsed.value,true);
    if(!result.ok)return send(503,{ok:false,error:result.reason||'ARCHIVE_QUERY_FAILED'});
    if(unifiedRoute)return send(200,compactH1Replay(result,true));
    // Verify legacy PCR/PDC using exact archived provenance before discarding bulky canonical rows.
    return send(200,{ok:true,mode:'RECORDED_READ_ONLY',request:result.request,
+    ...(source==='drive'?{source:'DRIVE_EOD'}:{}),
     market:compactRows(result.market||[]),options:compactRows(resolveRecordedOptionPdc(result)),
     chain:compactRows(resolveRecordedFullPcr(result)),continuity:result.continuity||null});
   }catch{return send(503,{ok:false,error:'RECORDED_STORAGE_UNAVAILABLE',...((ragRoute||historyRoute)?{status:'BLOCKED',reason:'EVIDENCE_SOURCE_UNAVAILABLE'}:{})});}

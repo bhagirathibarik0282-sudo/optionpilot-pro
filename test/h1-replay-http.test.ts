@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createRecordedDashboardDriveSource } from "../recorded-dashboard-drive-source.js";
+import type { H1ReplayRequest } from "../h1-replay-http.js";
 import { buildH1ReplayContinuity, buildH1ReplayMarkerGapEvidence, parseH1ReplayRequest, runH1ReplayRead, runH1ReplayPairRead } from "../h1-replay-http.js";
 
 test('raw canonical read avoids wide database sort and retains exact microsecond row order privately',async()=>{
@@ -285,4 +287,84 @@ test('required raw gap read failure remains fail closed', async () => {
 test('only the explicit dashboard projection changes the canonical SQL; default research remains raw',async()=>{
  const request={symbol:'NIFTY',tradeDate:'2026-10-23',fromTime:'09:15',toTime:'09:15',scope:'CORE'} as const;
  for(const projected of [false,true]){const sqls:string[]=[];const r=await runH1ReplayRead(request,async(sql:string)=>{sqls.push(sql);return [] as any;},projected);assert.equal(r.ok,true);const canonical=sqls.find(s=>s.includes("kind = 'H1_CANONICAL_MARKET_ARCHIVE'"))!;assert.equal(canonical.includes('jsonb_array_elements'),projected);assert.equal(canonical.includes('AS MATERIALIZED'),projected);if(!projected)assert(canonical.includes("payload->'market' AS market"));}
+});
+
+const request: H1ReplayRequest = {
+  tradeDate: "2026-09-03", symbol: "NIFTY", fromTime: "09:35", toTime: "09:38", scope: "CORE",
+};
+const minute = "2026-09-03T04:05:00Z";
+const datedRow = { symbol: request.symbol, minute_bucket: minute };
+const expectedArchive = {
+  market: [datedRow],
+  options: [{ ...datedRow, ltp: 150, atm_offset: 0 }],
+  chain: [{ ...datedRow, expiry: "2026-09-08" }],
+};
+const payload = {
+  schemaVersion: "EOD_ARCHIVE_V2", tradingDate: request.tradeDate,
+  marketSnapshots: [...expectedArchive.market, { ...datedRow, symbol: "SENSEX" }],
+  optionSnapshots: [...expectedArchive.options, { ...datedRow, minute_bucket: "2026-09-03T04:09:00Z" }],
+  chainStates: expectedArchive.chain,
+};
+type Query = NonNullable<Parameters<typeof createRecordedDashboardDriveSource>[0]>;
+
+test("only a verified receipt can load Drive rows, and the cache is scoped to its checksum", async () => {
+  let checkout = "a".repeat(64);
+  let downloads = 0;
+  const query = (async (sql: string, values: unknown[]) => {
+    assert.match(sql, /status = 'DRIVE_VERIFIED'/);
+    assert.deepEqual(values, [request.tradeDate, `EOD:${request.tradeDate}`]);
+    return { rows: checkout ? [{ drive_file_id: "file-123", checksum_sha256: checkout }] : [] };
+  }) as Query;
+  const read = createRecordedDashboardDriveSource(query, async (id, sha) => {
+    assert.equal(id, "file-123");
+    assert.equal(sha, checkout);
+    downloads++;
+    return payload;
+  });
+  assert.deepEqual(await read(request), expectedArchive);
+  assert.deepEqual(await read(request), expectedArchive);
+  assert.equal(downloads, 1);
+  checkout = "b".repeat(64);
+  assert.deepEqual(await read(request), expectedArchive);
+  assert.equal(downloads, 2);
+  checkout = "";
+  await assert.rejects(() => read(request), /DRIVE_EOD_RECEIPT_UNAVAILABLE/);
+  assert.equal(downloads, 2);
+});
+
+test("a bad date fails closed and does not poison the next archive read", async () => {
+  const query = (async () => ({ rows: [{ drive_file_id: "file-123", checksum_sha256: "a".repeat(64) }] })) as Query;
+  let badDate = true;
+  const read = createRecordedDashboardDriveSource(query, async () =>
+    badDate ? { ...payload, tradingDate: "2026-09-02" } : payload,
+  );
+  await assert.rejects(() => read(request), /DRIVE_EOD_SCHEMA_OR_DATE_MISMATCH/);
+  badDate = false;
+  assert.deepEqual(await read(request), expectedArchive);
+});
+
+test("Drive rows use the existing typed replay projection, PG markers, provenance and CORE scope", async () => {
+  const calls: Array<{ sql: string; values: unknown[] }> = [];
+  const read = async <T extends Record<string, unknown>>(sql: string, values: unknown[]): Promise<T[]> => {
+    calls.push({ sql, values });
+    const result = sql.includes("SELECT minute_bucket, truth_verdict, created_at FROM markers")
+      ? [{ minute_bucket: minute, truth_verdict: "TRUE", created_at: minute }]
+      : [];
+    return result as unknown as T[];
+  };
+  const result = await runH1ReplayRead(request, read, true, expectedArchive);
+  assert.equal(result.ok, true);
+  assert.match(calls[0].sql, /H1_TRUTH_MARKER/);
+  assert.match(calls[4].sql, /H1_CANONICAL_MARKET_ARCHIVE/);
+  assert.match(calls[1].sql, /jsonb_populate_recordset\(NULL::market_snapshot_1m, \$5::jsonb\)/);
+  assert.match(calls[2].sql, /jsonb_populate_recordset\(NULL::chain_state_1m, \$5::jsonb\)/);
+  assert.match(calls[3].sql, /jsonb_populate_recordset\(NULL::option_snapshot_1m, \$6::jsonb\)/);
+  assert.match(calls[3].sql, /o\.atm_offset BETWEEN -7 AND 7/);
+  assert.equal(JSON.parse(String(calls[1].values[1]))[0].truth_verdict, "TRUE");
+  assert.deepEqual(calls.slice(1, 4).map(call => JSON.parse(String(call.values.at(-1)))),
+    [expectedArchive.market, expectedArchive.chain, expectedArchive.options]);
+  const gaps = calls.at(-1)!;
+  assert.match(gaps.sql, /jsonb_populate_recordset\(NULL::chain_state_1m, \$7::jsonb\)/);
+  assert.deepEqual(gaps.values.slice(-3).map(value => JSON.parse(String(value))),
+    [expectedArchive.market, expectedArchive.options, expectedArchive.chain]);
 });

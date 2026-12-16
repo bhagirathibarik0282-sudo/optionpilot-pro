@@ -137,17 +137,36 @@ class TrinityTests(unittest.TestCase):
         from trinity_recorder import market_frame
         bar = self.t - 60
         now = self.t + 6.8
-        recorded = datetime.fromtimestamp(now-53.2, IST)
+        recorded = datetime.fromtimestamp(now-53.15, IST)
         row = (25684.25, 25829.95, "TRUE", None, recorded, None,
                "snapshot", "H1_RUNTIME_BRIDGE_V1")
         f = market_frame(row, now, bar)
         self.assertTrue(f["freshness"])
-        self.assertAlmostEqual(f["market_quote_age_seconds"], 53.2, places=4)
+        self.assertAlmostEqual(f["market_quote_age_seconds"], 53.15, places=4)
+        self.assertEqual(f["vwap"],25829.95)
+        boundary = row[:4]+(datetime.fromtimestamp(bar,IST),)+row[5:]
+        self.assertTrue(market_frame(boundary,self.t+10,bar)["freshness"])
+        self.assertFalse(market_frame(boundary,self.t+10.01,bar)["freshness"])
         self.assertAlmostEqual(f["bar_close_lag_seconds"], 6.8, places=4)
         self.assertEqual(f["market_quote_time_source"], "RECORDER_WRITE")
         self.assertFalse(market_frame(row, now+18, bar)["freshness"])
         self.assertFalse(market_frame(row, self.t+10.1, bar)["freshness"])
         self.assertIsNone(market_frame(row[:4]+(None,)+row[5:], now, bar))
+
+    def test_snapshot_paper_admission_and_strict_bar_key(self):
+        from trinity import signal_bar_key, dedupe_reason
+        f = dict(self.f, signal_t=self.t, bar_t=self.t-60)
+        q = dict(quote(self.t-19), received=self.t-2, quote_age_seconds=19)
+        self.assertEqual(admit(self.state,f,self.sig,q,self.t,1),"QUOTE")
+        for bad in (dict(q,received=self.t+1),dict(q,quote_age_seconds=31),
+                    dict(q,ts=self.t-31),dict(q,ask=101,ltp=100)):
+            self.assertNotEqual(admit(self.state,f,self.sig,bad,self.t,1,recorder_paper=True),"OPEN")
+        self.assertEqual(admit(self.state,f,self.sig,q,self.t,181,recorder_paper=True),"FEED")
+        self.assertEqual(admit(self.state,f,self.sig,q,self.t,1,recorder_paper=True),"OPEN")
+        self.assertTrue(next(iter(self.state["positions"].values()))["simulated_fill"])
+        self.state["positions"].clear()
+        self.state["signal_bars"]={signal_bar_key(f,self.sig):True}
+        self.assertEqual(dedupe_reason(self.state,f,self.sig,self.t,True),"DEDUPED_BAR")
 
     def test_daily_weekly_and_restart(self):
         self.open()

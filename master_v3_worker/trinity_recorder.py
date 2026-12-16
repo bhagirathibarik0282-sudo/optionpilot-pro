@@ -78,6 +78,7 @@ def read_range(cur, symbol, start, end, current, following):
 def update_frame(memory, symbol, bar, market, cw, nw, now):
     """Use the same causal path during startup replay and minute evaluation."""
     frame = market_frame(market, now, bar)
+    memory["last_processed_bar"] = bar
     if 915 <= hm(bar) <= 930:
         memory["opening_market_rows"] = memory.get("opening_market_rows", 0) + 1
     if frame is None or not frame["freshness"]:
@@ -105,13 +106,15 @@ def hydrate(cur, state, symbol, item, bar):
     key = symbol + "/" + expiry
     memories = state.setdefault("features", {})
     old = memories.get(key, {})
-    if old.get("canonical_replay_v1") and (hm(bar) < 945 or
-            old.get("regime") not in (None, "NO_OPEN_DATA", "OPENING_INCOMPLETE")):
+    if (old.get("canonical_replay_v1") and old.get("last_processed_bar") == bar-60
+            and (hm(bar) < 945 or old.get("regime") not in
+                 (None, "NO_OPEN_DATA", "OPENING_INCOMPLETE"))):
         return False
     if old.get("last_hydrate_attempt") == bar:
         return False
     opening = local(bar).replace(hour=9, minute=15, second=0, microsecond=0).timestamp()
-    rebuilt = dict(canonical_replay_v1=True, last_hydrate_attempt=bar)
+    rebuilt = dict(canonical_replay_v1=True, last_hydrate_attempt=bar,
+                   last_processed_bar=bar-60)
     for t, market, cw, nw in read_range(cur, symbol, opening, bar-60, current, following):
         update_frame(rebuilt, symbol, t, market, cw, nw, t+60)
     # Chain metrics are diagnostic only: the locked ch04 classifier is derived
@@ -129,5 +132,7 @@ def hydrate(cur, state, symbol, item, bar):
         regime = classify(rebuilt.get("opening", []))
         rebuilt["regime"] = ("OPENING_INCOMPLETE" if regime == "NO_OPEN_DATA"
                              and rebuilt.get("opening_market_rows", 0) else regime)
+    # The cursor is a replay watermark even when the latest minute had no row.
+    rebuilt["last_processed_bar"] = bar-60
     memories[key] = rebuilt
     return True

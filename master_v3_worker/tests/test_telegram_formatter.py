@@ -212,20 +212,26 @@ def test_claim_and_queue(monkeypatch):
     monkeypatch.setenv("TRINITY_DATABASE_URL", os.environ["TRINITY_TEST_DATABASE_URL"])
     monkeypatch.setenv("TELEGRAM_CHAT_ID_SENSEX", "test")
     monkeypatch.setattr(tg, "TELEGRAM_BOT_TOKEN", "test")
-    send = Mock(side_effect=[(42, None), (None, "Timeout")])
+    def simulate(token, body, expires, *, attempts):
+        if send.call_count == 1:
+            return 42, None
+        attempts.extend([1, 2, 3, 4])
+        return None, "Timeout"
+
+    send = Mock(side_effect=simulate)
     monkeypatch.setattr(tg, "send_telegram_safe", send)
     ledger = Ledger()
     with ledger.connection() as cur:
         cur.execute(
-            "CREATE TEMP TABLE trinity_signal_locks(signal_key text primary key, status text not null, tg_message_id bigint)"
+            "CREATE TEMP TABLE trinity_signal_locks(signal_key text primary key, engine text not null, symbol text not null, created_at timestamptz not null, status text not null, tg_message_id bigint)"
         )
         cur.execute(
-            "CREATE TEMP TABLE telegram_failed_queue(signal_key text, payload jsonb, last_error text)"
+            "CREATE TEMP TABLE telegram_failed_queue(id bigserial primary key, chat_id text not null, payload_json jsonb not null, attempt_count integer not null, last_error text, next_retry_at timestamptz not null, created_at timestamptz not null)"
         )
     event = dict(
         F,
         signal_key=signal_key(F),
-        contract={},
+        contract={"engine":MWR},
         text="PAPER",
         silent=False,
         expires=time.time() + 60,
@@ -238,8 +244,8 @@ def test_claim_and_queue(monkeypatch):
             "SELECT status,tg_message_id FROM trinity_signal_locks ORDER BY status"
         )
         assert cur.fetchall() == [("FAILED", None), ("SENT", 42)]
-        cur.execute("SELECT signal_key,last_error FROM telegram_failed_queue")
-        assert cur.fetchall() == [("other", "Timeout")]
+        cur.execute("SELECT payload_json->>'signal_key',last_error,attempt_count,chat_id FROM telegram_failed_queue")
+        assert cur.fetchall() == [("other", "Timeout", 4, "test")]
     ledger.pool.closeall()
 
 

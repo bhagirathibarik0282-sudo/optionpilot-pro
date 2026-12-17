@@ -5,20 +5,21 @@ import logging
 import os
 import time
 import requests
-from psycopg2 import sql
 from psycopg2.extras import Json
 from config import TELEGRAM_BOT_TOKEN
 
 _sender = ThreadPoolExecutor(max_workers=1, thread_name_prefix="paper-tg")
 
 
-def send_telegram_safe(token, body, expires, *, post=requests.post, sleep=time.sleep):
+def send_telegram_safe(token, body, expires, *, post=requests.post, sleep=time.sleep, attempts=None):
     """Return Telegram id or a sanitized failure code. Never retry expired BUYs."""
     for delay in (1, 2, 4, None):
         if time.time() >= expires:
             return None, "EXPIRED"
         retry = 0
         try:
+            if attempts is not None:
+                attempts.append(time.time())
             response = post(
                 f"https://api.telegram.org/bot{token}/sendMessage", json=body, timeout=5
             )
@@ -47,85 +48,39 @@ def send_telegram_safe(token, body, expires, *, post=requests.post, sleep=time.s
         sleep(wait)
 
 
-def columns(cur, table):
-    cur.execute(
-        """SELECT attname FROM pg_attribute WHERE attrelid=%s::regclass
-        AND attnum>0 AND NOT attisdropped AND attgenerated=''""",
-        (table,),
-    )
-    return {row[0] for row in cur.fetchall()}
-
-
-def insert(cur, table, fields, conflict=False):
-    stmt = sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
-        sql.Identifier(table),
-        sql.SQL(",").join(map(sql.Identifier, fields)),
-        sql.SQL(",").join(sql.Placeholder() for _ in fields),
-    )
-    if conflict:
-        stmt += sql.SQL(" ON CONFLICT (signal_key) DO NOTHING RETURNING signal_key")
-    cur.execute(stmt, tuple(fields.values()))
-    return not conflict or cur.fetchone() is not None
-
-
 def deliver(ledger, event):
     symbol = event["symbol"]
-    chat = os.getenv(f"TELEGRAM_CHAT_ID_{symbol}") or os.getenv(
-        f"TELEGRAM_{symbol}_CHAT_ID"
-    )
+    chat = os.getenv(f"TELEGRAM_CHAT_ID_{symbol}") or os.getenv(f"TELEGRAM_{symbol}_CHAT_ID")
     key = event["signal_key"]
     body = dict(chat_id=chat, text=event["text"], disable_notification=event["silent"])
-    fields = {
-        **event["contract"],
-        "signal_key": key,
-        "symbol": symbol,
-        "chat_id": chat,
-        "date_ist": event["date_ist"],
-        "payload": Json(event),
-        "text": body["text"],
-        "message_text": body["text"],
-        "message": body["text"],
-    }
     with ledger.connection() as cur:
-        locks = columns(cur, "trinity_signal_locks")
-        queue = columns(cur, "telegram_failed_queue")
-        if not {
-            "signal_key",
-            "status",
-            "tg_message_id",
-        } <= locks or not queue.intersection(
-            {"payload", "text", "message", "message_text"}
-        ):
-            raise RuntimeError("Unsupported Telegram schema")
-        claim = {k: v for k, v in fields.items() if k in locks}
-        cur.execute(
-            """SELECT atthasdef FROM pg_attribute WHERE attrelid='trinity_signal_locks'::regclass
-                       AND attname='status'"""
-        )
-        if not cur.fetchone()[0]:
-            claim["status"] = "PENDING"
-        if not insert(cur, "trinity_signal_locks", claim, True):
+        cur.execute("""
+            INSERT INTO trinity_signal_locks(signal_key, engine, symbol, status, created_at)
+            VALUES (%s, %s, %s, 'PENDING', now())
+            ON CONFLICT (signal_key) DO NOTHING RETURNING signal_key
+        """, (key, event["contract"]["engine"], symbol))
+        if cur.fetchone() is None:
             return
+
+    attempts = []
     if chat and TELEGRAM_BOT_TOKEN:
-        mid, error = send_telegram_safe(TELEGRAM_BOT_TOKEN, body, event["expires"])
+        mid, error = send_telegram_safe(TELEGRAM_BOT_TOKEN, body, event["expires"], attempts=attempts)
     else:
         mid, error = None, "MISSING_ROUTE"
     with ledger.connection() as cur:
         if error:
             logging.warning("PAPER Telegram failed %s %s", key, error)
-            fields.update(
-                error=error, last_error=error, error_message=error, reason=error
-            )
-            insert(
-                cur,
-                "telegram_failed_queue",
-                {k: v for k, v in fields.items() if k in queue},
-            )
-        cur.execute(
-            """UPDATE trinity_signal_locks SET status=%s,tg_message_id=%s
-                       WHERE signal_key=%s""",
-            ("FAILED" if error else "SENT", mid, key),
-        )
+            # Expired alerts and missing routes require manual review. Never
+            # automatically replay a BUY beyond its tick validity window.
+            cur.execute("""
+                INSERT INTO telegram_failed_queue
+                    (chat_id, payload_json, attempt_count, last_error, next_retry_at, created_at)
+                VALUES (%s, %s, %s, %s, 'infinity'::timestamptz, now())
+            """, (chat or "", Json(event), len(attempts), error))
+        cur.execute("""
+            UPDATE trinity_signal_locks SET status=%s, tg_message_id=%s
+            WHERE signal_key=%s
+        """, ("FAILED" if error else "SENT", mid, key))
 
 
 def submit(ledger, event):

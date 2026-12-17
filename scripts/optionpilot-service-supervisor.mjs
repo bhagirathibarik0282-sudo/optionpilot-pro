@@ -245,6 +245,8 @@ return { server, status, reconcile, close };
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const supervisor = createSupervisor();
+  if (process.env.DATABASE_URL) void import("./trinity-telegram.mjs")
+    .then(m => m.start(process.env)).catch(() => console.warn("[TRINITY_TG] relay unavailable"));
   // One-shot, read-only schema inspection; dashboard startup never awaits it.
   console.log('[SCHEMA_DUMP] STARTUP_HOOK_ACTIVE');
   if (process.env.DATABASE_URL?.trim()) {

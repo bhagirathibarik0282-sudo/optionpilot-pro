@@ -27,6 +27,7 @@ from db import (
     save_kv, save_trade, load_causal_state, save_causal_snapshot,
 )
 from trinity import contracts
+from telegram_3ch_notifier import tier1_cw
 from trinity_runtime import Trinity
 from strategy import CAUSAL_SYMBOLS, Causal5mEngine, CleanMasterV3Engine
 
@@ -399,6 +400,11 @@ class WorkerRuntime:
 
         if self.trinity:
             self.trinity.reset()
+            # Keep Tier1_CW separate from the strategy's 3–7/8 DTE catalog.
+            self.trinity.tiers = {
+                symbol: tier1_cw(rows, symbol, today_d)
+                for symbol, rows in (("NIFTY", nfo_inst), ("BANKNIFTY", nfo_inst), ("SENSEX", bfo_inst))
+            }
         subscribe_options(nfo_inst, "NIFTY", "NFO", NIFTY_DTE_RANGE, pdc_map.get("NIFTY 50", 0), 50, 600, NIFTY_LOT_SIZE_OVERRIDE)
         subscribe_options(bfo_inst, "SENSEX", "BFO", SENSEX_DTE_RANGE, pdc_map.get("SENSEX", 0), 100, 1500, SENSEX_LOT_SIZE_OVERRIDE)
 

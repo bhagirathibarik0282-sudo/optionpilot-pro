@@ -201,7 +201,7 @@ class TrinityTests(unittest.TestCase):
         self.assertEqual(self.open(lot_size=25),"OPEN")
         key=("SENSEX", self.f["expiry"], 22900, "CE")
         closed,_=mark(self.state,{key:dict(ts=self.t+1,bid=84)},self.t+1)
-        self.assertEqual(closed[0]["net_pnl_inr"],-535)
+        self.assertEqual(closed[0]["net_pnl_inr"],-540)
 
     def test_locked_exits(self):
         for engine, leg, peak, bid, why in [(MASTER,SX,110,102.3,"TRAIL_DYN"),

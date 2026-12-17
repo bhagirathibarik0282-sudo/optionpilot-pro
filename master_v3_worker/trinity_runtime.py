@@ -9,6 +9,7 @@ from trinity import (COST, MASTER, MWR, PANIC, admit, hm, local,
                      mark, quote_ok, signals, strike_for, dedupe_reason, signal_dedupe_key,
                      signal_bar_key)
 from trinity_store import Ledger
+from telegram_3ch_notifier import notified
 from trinity_recorder import hydrate, read_range, update_frame
 from trinity import eligible
 
@@ -25,6 +26,7 @@ class Trinity:
         self.spots = {}
         self.feed = {}
         self.catalog = {}
+        self.tiers = {}
         self.lots = {}
         self.ledger = None
         self.status = "STARTING"
@@ -36,6 +38,7 @@ class Trinity:
             self.spots.clear()
             self.feed.clear()
             self.catalog.clear()
+            self.tiers.clear()
             self.lots.clear()
 
     def quote(self, meta, tick, now):
@@ -102,7 +105,7 @@ class Trinity:
         if (not getattr(self, "has_open", True) and
                 getattr(self, "last_evaluation", None) == minute):
             return
-        with self.ledger.transaction() as (cur, state, events):
+        with notified(self, rt) as (cur, state, events):
             with self.lock:
                 quotes, feed, catalog = self.quotes.copy(), self.feed.copy(), self.catalog.copy()
                 ticks = [tick for tick in self.ticks if tick[0] <= now]

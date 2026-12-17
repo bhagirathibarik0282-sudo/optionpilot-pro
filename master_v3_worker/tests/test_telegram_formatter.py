@@ -1,12 +1,11 @@
 from datetime import datetime
-from unittest.mock import Mock
+from pathlib import Path
+import json
+import subprocess
 import os
-import time
 
 import pytest
-import requests
 
-import telegram_delivery as tg
 from telegram_formatter import (
     MASTER,
     MWR,
@@ -176,77 +175,77 @@ def test_spread_scope(engine, symbol):
     assert result == ("SPREAD" if (engine, symbol) == (MWR, "SENSEX") else "OPEN")
 
 
+def relay(source):
+    root = Path(__file__).resolve().parents[1]
+    module = root.parent / "scripts" / "trinity-telegram.mjs"
+    subprocess.run(
+        ["node", "--input-type=module", "-e", """
+        import assert from 'node:assert/strict';
+        import {deliver,send_telegram_safe} from """ + json.dumps(module.as_uri()) + """;
+        const env={TELEGRAM_BOT_TOKEN:'fake',TELEGRAM_CHAT_ID_NIFTY:'11',
+                   TELEGRAM_CHAT_ID_SENSEX:'22',TELEGRAM_CHAT_ID_BANKNIFTY:'33'};
+        const event={signal_key:'key',contract:{engine:'MWR_ATM'},date_ist:'2026-12-17',
+          symbol:'SENSEX',event_key:'trinity:2026-12-17:SENSEX:buy:test',
+          text:'PAPER • SENSEX | BUY NOW', expires:Date.now()/1000+60};
+        const ok=async()=>({status:200,json:async()=>({ok:true,result:{message_id:42,chat:{id:22}}})});
+        const waits=[], wait=async n=>waits.push(n);
+        """ + source], cwd=root, check=True, timeout=15
+    )
+
+
 def test_429():
-    limited = Mock(status_code=429, ok=False)
-    limited.json.return_value = {"parameters": {"retry_after": 6}}
-    ok = Mock(status_code=200, ok=True)
-    ok.json.return_value = {"ok": True, "result": {"message_id": 42}}
-    waits = []
-    assert tg.send_telegram_safe(
-        "test",
-        {},
-        time.time() + 60,
-        post=Mock(side_effect=[limited, ok]),
-        sleep=waits.append,
-    ) == (42, None)
-    assert waits == [6]
+    relay("""
+        let calls=0;
+        const send=async()=>++calls===1 ? {status:429,json:async()=>({parameters:{retry_after:6}})} : ok();
+        assert.deepEqual(await send_telegram_safe(env,event,'22',send,wait),{attempts:2,id:42});
+        assert.deepEqual(waits,[6000]);
+    """)
 
 
 def test_retry_exhaustion():
-    post = Mock(side_effect=requests.Timeout)
-    waits = []
-    assert tg.send_telegram_safe(
-        "test", {}, time.time() + 60, post=post, sleep=waits.append
-    ) == (None, "Timeout")
-    assert post.call_count == 4 and waits == [1, 2, 4]
-    assert tg.send_telegram_safe("test", {}, 0, post=post) == (None, "EXPIRED")
-    assert post.call_count == 4
+    relay("""
+        const fail=async()=>{throw Error('timeout')};
+        assert.deepEqual(await send_telegram_safe(env,event,'22',fail,wait),{attempts:4,error:'UNCONFIRMED'});
+        assert.deepEqual(waits,[1000,2000,4000]);
+        event.expires=0;
+        assert.deepEqual(await send_telegram_safe(env,event,'22',fail,wait),{attempts:0,error:'EXPIRED'});
+    """)
 
 
-@pytest.mark.skipif(
-    not os.getenv("TRINITY_TEST_DATABASE_URL"), reason="requires disposable PostgreSQL"
-)
-def test_claim_and_queue(monkeypatch):
-    from trinity_store import Ledger
-
-    monkeypatch.setenv("TRINITY_DATABASE_URL", os.environ["TRINITY_TEST_DATABASE_URL"])
-    monkeypatch.setenv("TELEGRAM_CHAT_ID_SENSEX", "test")
-    monkeypatch.setattr(tg, "TELEGRAM_BOT_TOKEN", "test")
-    def simulate(token, body, expires, *, attempts):
-        if send.call_count == 1:
-            return 42, None
-        attempts.extend([1, 2, 3, 4])
-        return None, "Timeout"
-
-    send = Mock(side_effect=simulate)
-    monkeypatch.setattr(tg, "send_telegram_safe", send)
-    ledger = Ledger()
-    with ledger.connection() as cur:
-        cur.execute(
-            "CREATE TEMP TABLE trinity_signal_locks(signal_key text primary key, engine text not null, symbol text not null, created_at timestamptz not null, status text not null, tg_message_id bigint)"
-        )
-        cur.execute(
-            "CREATE TEMP TABLE telegram_failed_queue(id bigserial primary key, chat_id text not null, payload_json jsonb not null, attempt_count integer not null, last_error text, next_retry_at timestamptz not null, created_at timestamptz not null)"
-        )
-    event = dict(
-        F,
-        signal_key=signal_key(F),
-        contract={"engine":MWR},
-        text="PAPER",
-        silent=False,
-        expires=time.time() + 60,
-    )
-    for key in [event["signal_key"]] * 2 + ["other"] * 2:
-        tg.deliver(ledger, dict(event, signal_key=key))
-    assert send.call_count == 2
-    with ledger.connection() as cur:
-        cur.execute(
-            "SELECT status,tg_message_id FROM trinity_signal_locks ORDER BY status"
-        )
-        assert cur.fetchall() == [("FAILED", None), ("SENT", 42)]
-        cur.execute("SELECT payload_json->>'signal_key',last_error,attempt_count,chat_id FROM telegram_failed_queue")
-        assert cur.fetchall() == [("other", "Timeout", 4, "test")]
-    ledger.pool.closeall()
+@pytest.mark.skipif(not os.getenv("TRINITY_TEST_DATABASE_URL"), reason="requires disposable PostgreSQL")
+def test_claim_and_queue():
+    relay("""
+        const {default:pg}=await import('pg');
+        const db=new pg.Client({connectionString:process.env.TRINITY_TEST_DATABASE_URL});
+        await db.connect();
+        try {
+          await db.query(`
+            CREATE TEMP TABLE tg_sent_events(event_key text primary key,symbol text,sent_at timestamptz);
+            CREATE TEMP TABLE trinity_signal_locks(signal_key text primary key,engine text not null,
+              symbol text not null,created_at timestamptz not null,status text not null,tg_message_id bigint);
+            CREATE TEMP TABLE telegram_failed_queue(id bigserial primary key,chat_id text not null,
+              payload_json jsonb not null,attempt_count integer not null,last_error text,
+              next_retry_at timestamptz not null,created_at timestamptz not null)`);
+          let calls=0;
+          const send=async(url,opts)=>{
+            calls++;
+            assert.equal(JSON.parse(opts.body).chat_id,'22');
+            return ok();
+          };
+          await deliver(db,env,event,send,wait);
+          await deliver(db,env,{...event,event_key:event.event_key+'2'},send,wait);
+          assert.equal(calls,1);
+          const other={...event,signal_key:'other',event_key:event.event_key+'3'};
+          const fail=async()=>{throw Error('timeout')};
+          await deliver(db,env,other,fail,wait);
+          await deliver(db,env,other,fail,wait);
+          assert.deepEqual(waits,[1000,2000,4000]);
+          assert.deepEqual((await db.query('SELECT status,tg_message_id FROM trinity_signal_locks ORDER BY status')).rows,
+            [{status:'FAILED',tg_message_id:null},{status:'SENT',tg_message_id:'42'}]);
+          assert.deepEqual((await db.query("SELECT payload_json->>'signal_key' AS key,attempt_count,chat_id FROM telegram_failed_queue")).rows,
+            [{key:'other',attempt_count:4,chat_id:'22'}]);
+        } finally {await db.end()}
+    """)
 
 
 def test_broker_tick_drives_price_and_age():

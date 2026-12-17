@@ -14,14 +14,17 @@ class Alerts(unittest.TestCase):
         def run(now,*items):
             events = list(items)
             alerts(s,events,now,True,{}, {})
-            return [p for k,p in events if k in ("TG_PAPER","TG_TRADE")]
+            return [p for k,p in events if k=="TG_PAPER"]
         self.assertEqual(len(run(t)),6)
         self.assertFalse(run(t))
         p = dict(symbol="NIFTY",strike=23000,side="CE",engine=MWR,leg="ATM",expiry="2026-12-24",
                  entry_t=t,entry_quote_t=t,entry_ask=100,bid=99,cost_inr=140,lot_size=65,
                  date_ist="2026-12-17",peak=100,forced=None)
         s["positions"]["p"]=p
-        self.assertIn("₹101.00",run(t,("PAPER_FILL",p))[0]["text"])
+        buy = run(t,("PAPER_FILL",p))[0]
+        self.assertIn("₹101.00",buy["text"])
+        self.assertTrue(buy["signal_key"].startswith("2026-12-17:MWR_ATM:NIFTY:"))
+        self.assertEqual(buy["contract"]["engine"], MWR)
         self.assertIn("STALE",run(t+31)[0]["text"])
         self.assertFalse(run(t+32))
         p.update(exit_quote_t=t+60,bid=102)

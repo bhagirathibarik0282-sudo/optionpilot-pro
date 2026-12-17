@@ -1,10 +1,9 @@
-"""PAPER outbox. The supervisor retains non-trade notifications."""
+"""PAPER outbox. The existing supervisor owns credentials and HTTP."""
 from contextlib import contextmanager
 import logging
 import time
 from trinity import EXECUTION_MODE, execution_hold, local, hm
 from telegram_formatter import buy, exit_now, signal_key
-from telegram_delivery import submit
 
 SYMBOLS = ("NIFTY", "BANKNIFTY", "SENSEX")
 
@@ -15,13 +14,11 @@ def tier1_cw(rows, symbol, day):
                 and 0 <= (r["expiry"] - day).days <= 7), default=None)
 
 
-def own_trade(events, p, closing):
-    # Keep the legacy supervisor from also dispatching this trade.
+def tag_trade(events, p, closing):
     _, event = events[-1]
     contract = {k:p[k] for k in ("engine","expiry","strike","side")}
     contract["bar_t"] = p.get("bar_t", int(p.get("signal_t",p["entry_t"])//60)*60)
     event.update(contract=contract, signal_key=("EXIT:" if closing else "")+signal_key({**p,**contract}))
-    events[-1] = ("TG_TRADE", event)
 
 
 def alerts(state, events, now, connected, tiers, feed):
@@ -63,7 +60,7 @@ def alerts(state, events, now, connected, tiers, feed):
         if kind == "EXIT":
             running += p["net_pnl_inr"]
             emit(p["symbol"], "exit:"+identity(p), f'EXIT NOW • {label(p)}\n'+exit_now(p,running,state["day_stop"]))
-            own_trade(events,p,True)
+            tag_trade(events,p,True)
         elif kind == "PAPER_FILL" and not state["day_stop"]:
             ts = p["entry_quote_t"]
             if abs(now-ts)>30 or not any(identity(q)==identity(p) for q in state["positions"].values()):
@@ -71,7 +68,7 @@ def alerts(state, events, now, connected, tiers, feed):
             deadline = min(local(p["entry_t"]+execution_hold(p)),local(now).replace(hour=15,minute=15,second=0,microsecond=0))
             emit(p["symbol"], "buy:"+identity(p), f'BUY NOW • {label(p)}\n'+buy(p,running,now-ts,deadline),
                  until=min(ts+30,deadline.timestamp()))
-            own_trade(events,p,False)
+            tag_trade(events,p,False)
     for p in state["positions"].values():
         uid = identity(p)
         ts = p.get("exit_quote_t",p["entry_quote_t"])
@@ -99,7 +96,3 @@ def notified(worker, rt):
             alerts(state, events, time.time(), rt.connected, worker.tiers, worker.feed)
         except Exception as exc:
             logging.warning("PAPER notification unavailable %s", type(exc).__name__)
-    # Ledger transaction has committed and released the portfolio row lock.
-    for kind, event in events:
-        if kind == "TG_TRADE":
-            submit(worker.ledger,event)

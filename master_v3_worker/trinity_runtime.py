@@ -11,7 +11,24 @@ from trinity import (COST, MASTER, MWR, PANIC, admit, hm, local,
 from trinity_store import Ledger
 from telegram_3ch_notifier import notified
 from trinity_recorder import hydrate, read_range, update_frame
-from trinity import eligible
+from trinity import eligible, finite, SKEW_P50
+from telegram_formatter import spread_pct, spread_blocked
+
+
+def skip_reason(f, engine):
+    symbol = f["symbol"]
+    if not eligible(symbol, f["dte"]):
+        return "CONTRACT_INELIGIBLE"
+    if abs(f.get("tick_age_s", 0)) > 30:
+        return "QAGE_GT_30S"
+    if spread_blocked(engine, symbol, f.get("spread_pct", 0)):
+        return "SENSEX_MWR_SPREAD_GT_040"
+    if engine in (PANIC, MWR) and finite(f.get("vwap")) and f["spot"] <= f["vwap"]:
+        return "SPOT_LE_VWAP"
+    if engine == PANIC and finite(f.get("iv_skew")) and f["iv_skew"] <= SKEW_P50[symbol]:
+        return "SKEW_BELOW_P50"
+    # Bearish Master needs spot BELOW VWAP. Never mislabel time, wall or regime misses.
+    return None
 
 log = logging.getLogger(__name__)
 
@@ -185,7 +202,7 @@ class Trinity:
                 causal = dict(rt.causal.latest_signals) if rt.causal else {}
             for symbol in COST:
                 item = catalog.get(symbol)
-                f = dict(date_ist=state["day"], symbol=symbol, signal_t=minute,
+                f = dict(date_ist=state["day"], symbol=symbol, signal_t=minute, require_live_tick=True,
                          signal_ist=local(minute).isoformat(), freshness=False,
                          freshness_checked=False)
                 if item:
@@ -230,6 +247,12 @@ class Trinity:
                 decision = admit(state, f, sig, q, now, gap,
                                  recorder_paper=snapshot_quote is not None)
             record = dict(f, engine=engine, leg=leg, side=side, strike=strike, decision=decision)
+            if q:
+                record["tick_age_s"] = now - q["ts"]
+                if decision == "QUOTE" and abs(record["tick_age_s"]) > 30:
+                    record.update(decision="NO_SIGNAL", skip_reason="QAGE_GT_30S")
+                elif decision == "SPREAD":
+                    record.update(decision="NO_SIGNAL", skip_reason="SENSEX_MWR_SPREAD_GT_040")
             if decision == "OPEN":
                 record.update(state["positions"][f"{engine}/{sym}/{strike:g}"])
                 record.update(execution_mode="PAPER", simulated_fill=True)
@@ -266,7 +289,7 @@ class Trinity:
         f.update(expiry=expiry, dte=(current-day).days, bar_t=bar, feature_minute=ts,
                  signal_t=now, signal_ist=local(now).isoformat(), feature_version="ch03-ch04-v1")
         if catalog_day != day or not eligible(symbol, f["dte"]):
-            events.append(("DECISION", dict(f, decision="CONTRACT_INELIGIBLE")))
+            events.append(("DECISION", dict(f, decision="CONTRACT_INELIGIBLE", skip_reason="CONTRACT_INELIGIBLE")))
             return
         # Persisted memory is recovered before current-bar signal evaluation.
         self.recover(cur, state, events, symbol, item, bar)
@@ -300,7 +323,7 @@ class Trinity:
         f.update(signal_t=decision_t, signal_ist=local(decision_t).isoformat())
         if features:
             f.update(features)
-            self.decide(state, events, f, (PANIC, MWR), cw)
+            self.decide(state, events, f, (PANIC, MWR), cw, quotes)
         else:
             events.append(("REJECT", dict(f, decision="NO_COMMON_ATM")))
         # Causal heavyweight/sector inputs may not override recorder identity,
@@ -332,15 +355,18 @@ class Trinity:
         if causal.get("last_bar_close_ep", 0) > ts:
             events.append(("REJECT", dict(f, engine=MASTER, decision="FUTURE_CAUSAL_BAR")))
             return
-        self.decide(state, events, f, (MASTER,), cw)
+        self.decide(state, events, f, (MASTER,), cw, quotes)
 
-    def decide(self, state, events, f, engines, book):
+    def decide(self, state, events, f, engines, book, quotes=None):
         symbol, expiry = f["symbol"], f["expiry"]
         candidates = {sig[0]: sig for sig in signals(f)}
         for engine in engines:
             sig = candidates.get(engine)
             if not sig:
-                events.append(("DECISION", dict(f, engine=engine, decision="NO_SIGNAL")))
+                why = skip_reason(f, engine)
+                result = (dict(decision="NO_SIGNAL", skip_reason=why) if why
+                          else dict(decision="OTHER_SIGNAL_CONDITIONS_UNMET"))
+                events.append(("DECISION", dict(f, engine=engine, **result)))
                 continue
             engine, leg, side = sig
             strike = strike_for(engine, symbol, side, f["atm"])
@@ -353,19 +379,40 @@ class Trinity:
             if duplicate:
                 events.append(("DECISION", dict(candidate, decision=duplicate)))
                 continue
-            option = book.get((strike, side))
-            if not option:
+            # Price and age must come from the same broker tick. Replay can use
+            # the persisted exchange timestamp, never the DB write timestamp.
+            live = (quotes or {}).get(key)
+            if f.get("require_live_tick") and (not live or "received" not in live):
                 events.append(("DECISION", dict(candidate, decision="CANDIDATE_QUOTE_STALE_OR_MISSING")))
                 continue
-            age = option["quote_age_seconds"]
+            if live is not None and "received" in live:
+                age = f["signal_t"] - live["ts"]
+                snapshot_quote = dict(live, quote_age_seconds=age)
+                candidate["tick_source"] = "KITE"
+            else:
+                option = book.get((strike, side))
+                if not option:
+                    events.append(("DECISION", dict(candidate, decision="CANDIDATE_QUOTE_STALE_OR_MISSING")))
+                    continue
+                age = option["quote_age_seconds"]
+                snapshot_quote = dict(ts=option["quote_t"], received=option["received"],
+                                      bid=option["bid"], ask=option["ask"], ltp=option["ltp"],
+                                      quote_age_seconds=age)
+                candidate["tick_source"] = "option_snapshot_1m"
             candidate.update(option_quote_age_seconds=max(0.0, age),
                              option_quote_age_signed_seconds=age,
-                             option_quote_t=option["quote_t"])
-            snapshot_quote = dict(ts=option["quote_t"], received=option["received"],
-                                  bid=option["bid"], ask=option["ask"], ltp=option["ltp"],
-                                  quote_age_seconds=age)
+                             option_quote_t=snapshot_quote["ts"])
+            candidate["tick_age_s"] = f["signal_t"] - snapshot_quote["ts"]
+            if abs(candidate["tick_age_s"]) > 30:
+                events.append(("DECISION", dict(candidate, decision="NO_SIGNAL", skip_reason="QAGE_GT_30S")))
+                continue
             if not quote_ok(snapshot_quote, f["signal_t"]) or snapshot_quote["received"] > f["signal_t"]:
                 events.append(("DECISION", dict(candidate, decision="CANDIDATE_QUOTE_STALE_OR_MISSING")))
+                continue
+            candidate["spread_pct"] = spread_pct(snapshot_quote)
+            if spread_blocked(engine, symbol, candidate["spread_pct"]):
+                events.append(("DECISION", dict(candidate, decision="NO_SIGNAL",
+                                                skip_reason="SENSEX_MWR_SPREAD_GT_040")))
                 continue
             state.setdefault("signal_seen", {})[candidate["signal_dedupe_key"]] = f["signal_t"]
             state.setdefault("signal_bars", {})[candidate["signal_bar_key"]] = True

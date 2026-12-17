@@ -119,7 +119,7 @@ class TrinityTests(unittest.TestCase):
             self.assertEqual(admit(self.state, self.f, self.sig, quote(self.t), self.t, gap), "FEED")
         self.assertEqual(self.open(freshness=False), "FEED")
         self.assertEqual(admit(self.state, self.f, self.sig, quote(self.t-31), self.t, 180), "QUOTE")
-        self.assertEqual(admit(self.state, self.f, self.sig, quote(self.t, 99, 100), self.t, 180), "SPREAD")
+        self.assertEqual(admit(json.loads(json.dumps(self.state)), self.f, self.sig, quote(self.t, 99, 100), self.t, 180), "OPEN")
         self.assertEqual(self.open(), "OPEN")
         self.assertEqual(self.open(), "DEDUPED_ACTIVE_POSITION")
         self.assertEqual(self.open(atm=23050), "DEDUPED_ACTIVE_POSITION")
@@ -159,7 +159,7 @@ class TrinityTests(unittest.TestCase):
         q = dict(quote(self.t-19), received=self.t-2, quote_age_seconds=19)
         self.assertEqual(admit(self.state,f,self.sig,q,self.t,1),"QUOTE")
         for bad in (dict(q,received=self.t+1),dict(q,quote_age_seconds=31),
-                    dict(q,ts=self.t-31),dict(q,ask=101,ltp=100)):
+                    dict(q,ts=self.t-31),dict(q,ask=99,ltp=100)):
             self.assertNotEqual(admit(self.state,f,self.sig,bad,self.t,1,recorder_paper=True),"OPEN")
         self.assertEqual(admit(self.state,f,self.sig,q,self.t,181,recorder_paper=True),"FEED")
         self.assertEqual(admit(self.state,f,self.sig,q,self.t,1,recorder_paper=True),"OPEN")

@@ -14,7 +14,7 @@ class Alerts(unittest.TestCase):
         def run(now,*items):
             events = list(items)
             alerts(s,events,now,True,{}, {})
-            return [p for k,p in events if k=="TG_PAPER"]
+            return [p for k,p in events if k in ("TG_PAPER","TG_TRADE")]
         self.assertEqual(len(run(t)),6)
         self.assertFalse(run(t))
         p = dict(symbol="NIFTY",strike=23000,side="CE",engine=MWR,leg="ATM",expiry="2026-12-24",

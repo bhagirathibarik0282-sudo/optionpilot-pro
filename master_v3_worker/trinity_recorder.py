@@ -2,7 +2,6 @@
 from trinity import finite, hm, local
 from trinity_features import observe, classify
 
-MARKET_MAX_AGE = 70.0
 BAR_MAX_LAG = 10.0
 QUOTE_MAX_AGE = 30.0
 FEATURE_VERSION = "ch03-ch04-v1"
@@ -22,11 +21,11 @@ def market_frame(row, now, bar):
     age = now - bound
     lag = max(0.0, now - close)
     if exchange is None:
-        age_ok = 0 <= age <= MARKET_MAX_AGE and now >= close and lag <= BAR_MAX_LAG
+        age_ok = now >= close and lag <= BAR_MAX_LAG
     else:
         age_ok = abs(age) <= QUOTE_MAX_AGE and now >= close and lag <= BAR_MAX_LAG
     return dict(spot=spot, vwap=vwap, vwap_source="market_snapshot_1m.vwap", snapshot_id=snapshot,
-                market_quote_t=observed,
+                market_quote_t=observed, bar_flush_s=now-recorded.timestamp(),
                 market_quote_time_source="EXCHANGE" if exchange is not None else "RECORDER_WRITE",
                 market_quote_age_seconds=age, bar_close_lag_seconds=lag,
                 freshness=bool(fresh in (True, "TRUE") and age_ok and finite(spot)

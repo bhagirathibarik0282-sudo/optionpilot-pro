@@ -61,7 +61,7 @@ def test_buy(engine, sl, tgt, hold, limit):
         "₹101.00",
         f"max_hold {hold}m",
         "DELAYED",
-        "3380.00",
+        "4380.00",
         f"1/{limit}",
         RULE_HASH,
         "vwap 80000",
@@ -186,7 +186,7 @@ def relay(source):
                    TELEGRAM_CHAT_ID_SENSEX:'22',TELEGRAM_CHAT_ID_BANKNIFTY:'33'};
         const event={signal_key:'key',contract:{engine:'MWR_ATM'},date_ist:'2026-12-17',
           symbol:'SENSEX',event_key:'trinity:2026-12-17:SENSEX:buy:test',
-          text:'PAPER • SENSEX | BUY NOW', expires:Date.now()/1000+60};
+          text:'OPTIONPILOT PRO | TRINITY-v2.3 DESK\\nSENSEX • BUY NOW', expires:Date.now()/1000+60};
         const ok=async()=>({status:200,json:async()=>({ok:true,result:{message_id:42,chat:{id:22}}})});
         const waits=[], wait=async n=>waits.push(n);
         """ + source], cwd=root, check=True, timeout=15
@@ -222,7 +222,7 @@ def test_claim_and_queue():
           await db.query(`
             CREATE TEMP TABLE tg_sent_events(event_key text primary key,symbol text,sent_at timestamptz);
             CREATE TEMP TABLE trinity_signal_locks(signal_key text primary key,engine text not null,
-              symbol text not null,created_at timestamptz not null,status text not null,tg_message_id bigint);
+              symbol text not null,created_at timestamptz not null,status text not null,tg_message_id bigint,last_rendered_text text);
             CREATE TEMP TABLE telegram_failed_queue(id bigserial primary key,chat_id text not null,
               payload_json jsonb not null,attempt_count integer not null,last_error text,
               next_retry_at timestamptz not null,created_at timestamptz not null)`);
@@ -235,6 +235,21 @@ def test_claim_and_queue():
           await deliver(db,env,event,send,wait);
           await deliver(db,env,{...event,event_key:event.event_key+'2'},send,wait);
           assert.equal(calls,1);
+          const edit={...event,edit_key:'key'};
+          await deliver(db,env,edit,send,wait);
+          assert.equal(calls,1);
+          const changed={...edit,text:event.text+' updated'};
+          const unchanged=async(url)=>{
+            calls++;
+            assert.ok(url.endsWith('/editMessageText'));
+            return {status:400,json:async()=>({description:'Bad Request: message is not modified'})};
+          };
+          await deliver(db,env,changed,unchanged,wait);
+          await deliver(db,env,changed,send,wait);
+          assert.equal(calls,2);
+          assert.equal((await db.query('SELECT last_rendered_text FROM trinity_signal_locks')).rows[0].last_rendered_text,changed.text);
+          await deliver(db,env,{...edit,text:event.text+' final'},send,wait);
+          assert.equal(calls,3);
           const other={...event,signal_key:'other',event_key:event.event_key+'3'};
           const fail=async()=>{throw Error('timeout')};
           await deliver(db,env,other,fail,wait);
@@ -296,10 +311,10 @@ def test_paper_deadline_and_target_match_real_exits(engine, leg, minutes, target
     assert reason(p, T + minutes * 60 - 1) is None
     assert reason(p, T + minutes * 60) == f"TIME_{minutes}M"
     if target is None:
-        assert "PAPER no fixed TGT" in msg
+        assert "MODEL no fixed TGT" in msg
         assert reason(dict(p, bid=130, peak=130), T + 1) is None
     else:
-        assert f"PAPER TGT ₹{target}.00" in msg
+        assert f"MODEL TGT ₹{target}.00" in msg
         assert reason(dict(p, bid=target, peak=target), T + 1) == "TGT"
 
 

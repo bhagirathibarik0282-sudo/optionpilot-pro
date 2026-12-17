@@ -2,8 +2,7 @@
 from trinity import finite, hm, local
 from trinity_features import observe, classify
 
-BAR_MAX_LAG = 10.0
-QUOTE_MAX_AGE = 30.0
+from desk_rules import db_fresh
 FEATURE_VERSION = "ch03-ch04-v1"
 
 
@@ -12,7 +11,7 @@ def market_frame(row, now, bar):
     close = bar + 60.0
     # The database receipt is necessary even when an exchange stamp exists.
     # A row written after the decision cutoff cannot be used retrospectively.
-    if (recorded is None or recorded.timestamp() > close
+    if (recorded is None or recorded.timestamp() > min(now,close+15)
             or (backend is not None and backend.timestamp() > recorded.timestamp())
             or (exchange is None and version not in ("H1_RUNTIME_BRIDGE_V1", "STORAGE_V3_PHASE1"))):
         return None
@@ -20,10 +19,7 @@ def market_frame(row, now, bar):
     bound = (exchange or backend or recorded).timestamp()
     age = now - bound
     lag = max(0.0, now - close)
-    if exchange is None:
-        age_ok = now >= close and lag <= BAR_MAX_LAG
-    else:
-        age_ok = abs(age) <= QUOTE_MAX_AGE and now >= close and lag <= BAR_MAX_LAG
+    age_ok = db_fresh(now,bar)
     return dict(spot=spot, vwap=vwap, vwap_source="market_snapshot_1m.vwap", snapshot_id=snapshot,
                 market_quote_t=observed, bar_flush_s=now-recorded.timestamp(),
                 market_quote_time_source="EXCHANGE" if exchange is not None else "RECORDER_WRITE",
@@ -33,7 +29,7 @@ def market_frame(row, now, bar):
                 freshness_checked=True)
 
 
-def read_range(cur, symbol, start, end, current, following):
+def read_range(cur, symbol, start, end, current, following, as_of=None):
     """One bounded, indexed range read per table; no writes or look-ahead."""
     if start > end:
         return []
@@ -48,7 +44,9 @@ def read_range(cur, symbol, start, end, current, following):
         return []
     cur.execute("""SELECT o.minute_bucket, o.expiry, o.strike, o.option_type,
                           o.bid,o.ask,o.oi,o.iv,o.quote_age_seconds,o.quote_timestamp,
-                          o.ltp,(to_jsonb(o)->>'recorded_at')::timestamptz
+                          o.ltp,(to_jsonb(o)->>'recorded_at')::timestamptz,
+                          json_build_object('Δ',to_jsonb(o)->'delta','Γ',to_jsonb(o)->'gamma',
+                                            'Θ',to_jsonb(o)->'theta','Vega',to_jsonb(o)->'vega','IV',o.iv)
                    FROM option_snapshot_1m o JOIN market_snapshot_1m m
                      ON m.symbol=o.symbol AND m.minute_bucket=o.minute_bucket
                     AND m.snapshot_id=o.snapshot_id
@@ -57,15 +55,15 @@ def read_range(cur, symbol, start, end, current, following):
                      AND o.expiry IN (%s,%s) AND o.quote_timestamp IS NOT NULL
                      AND abs(o.quote_age_seconds)<=30
                      AND (to_jsonb(o)->>'recorded_at')::timestamptz
-                         <= o.minute_bucket + interval '1 minute'
+                         <= least(o.minute_bucket + interval '75 seconds',to_timestamp(%s))
                    ORDER BY o.minute_bucket,o.strike,o.option_type""",
-                (symbol, start, end, current, following))
-    for bucket, exp, strike, side, bid, ask, oi, iv, age, stamp, ltp, received in cur.fetchall():
+                (symbol, start, end, current, following, as_of if as_of is not None else end+75))
+    for bucket, exp, strike, side, bid, ask, oi, iv, age, stamp, ltp, received, greeks in cur.fetchall():
         t = bucket.timestamp()
         if t not in frames:
             continue
         book = frames[t][1 if exp == current else 2]
-        book[strike, side.strip()] = dict(bid=bid, ask=ask, oi=oi, iv=iv,
+        book[strike, side.strip()] = dict(bid=bid, ask=ask, oi=oi, iv=iv, greeks=greeks,
                                          quote_age_seconds=age, quote_t=stamp.timestamp(),
                                          ltp=ltp, received=received.timestamp())
     return [(t, *parts) for t, parts in frames.items()]
@@ -95,7 +93,7 @@ def update_frame(memory, symbol, bar, market, cw, nw, now):
     return frame, features
 
 
-def hydrate(cur, state, symbol, item, bar):
+def hydrate(cur, state, symbol, item, bar, recovered=None):
     """Rebuild history before the current bar, with no signal/order side effects."""
     current, following, day = item
     expiry = current.isoformat()
@@ -111,8 +109,32 @@ def hydrate(cur, state, symbol, item, bar):
     opening = local(bar).replace(hour=9, minute=15, second=0, microsecond=0).timestamp()
     rebuilt = dict(canonical_replay_v1=True, last_hydrate_attempt=bar,
                    last_processed_bar=bar-60)
-    for t, market, cw, nw in read_range(cur, symbol, opening, bar-60, current, following):
-        update_frame(rebuilt, symbol, t, market, cw, nw, t+60)
+    # A historical index candle repairs spot only. Never synthesize executable
+    # option spreads, OI or canonical VWAP from OHLC.
+    frames = {t:(market,cw,nw) for t,market,cw,nw in
+              read_range(cur,symbol,opening,bar-60,current,following,bar)}
+    missing = {int(t):v for t,v in (recovered or {}).items()
+               if opening<=int(t)<bar and int(t) not in frames}
+    orphan = {}
+    if missing:
+        cur.execute("""SELECT minute_bucket,snapshot_id,expiry,strike,option_type,bid,ask,oi,iv
+                     FROM option_snapshot_1m WHERE symbol=%s AND expiry IN (%s,%s)
+                     AND minute_bucket BETWEEN to_timestamp(%s) AND to_timestamp(%s)
+                     AND recorded_at<=least(minute_bucket+interval '75 seconds',to_timestamp(%s))
+                     AND abs(quote_age_seconds)<=30 AND snapshot_id IS NOT NULL""",
+                     (symbol,current,following,min(missing),max(missing),bar))
+        for bucket,sid,exp,strike,side,bid,ask,oi,iv in cur.fetchall():
+            t=bucket.timestamp()
+            if t in missing:
+                books=orphan.setdefault(t,{}).setdefault(sid,({},{}))
+                books[int(exp!=current)][strike,side.strip()]=dict(bid=bid,ask=ask,oi=oi,iv=iv)
+    for t in sorted(set(frames)|set(missing)):
+        if t in frames:
+            update_frame(rebuilt,symbol,t,*frames[t],min(t+75,bar))
+        elif len(orphan.get(t,{}))==1:
+            cw,nw=next(iter(orphan[t].values()))
+            observe(rebuilt,symbol,t,missing[t],cw,nw)
+            rebuilt["historical_spot_repairs"]=rebuilt.get("historical_spot_repairs",0)+1
     # Chain metrics are diagnostic only: the locked ch04 classifier is derived
     # from executable ATM bid/ask and OI, not from archive straddle LTP or PCR.
     cur.execute("""SELECT minute_bucket,full_chain_oi_pcr,straddle_ltp

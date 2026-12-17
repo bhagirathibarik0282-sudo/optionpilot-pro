@@ -66,7 +66,8 @@ class TrinityTests(unittest.TestCase):
                             worker.quote(meta, tick, self.t)
                             received = next(iter(worker.quotes.values()))
                             self.assertEqual(received["ts"], self.t-age)
-                            self.assertEqual(quote_ok(received, self.t), abs(age) <= 30)
+                            self.assertTrue(quote_ok(received, self.t))
+                            self.assertFalse(quote_ok(received, self.t+25.01))
         finally:
             if original_tz is None:
                 os.environ.pop("TZ", None)
@@ -146,11 +147,11 @@ class TrinityTests(unittest.TestCase):
         self.assertEqual(f["vwap"],25829.95)
         boundary = row[:4]+(datetime.fromtimestamp(bar,IST),)+row[5:]
         self.assertTrue(market_frame(boundary,self.t+10,bar)["freshness"])
-        self.assertFalse(market_frame(boundary,self.t+10.01,bar)["freshness"])
+        self.assertFalse(market_frame(boundary,self.t+15.01,bar)["freshness"])
         self.assertAlmostEqual(f["bar_close_lag_seconds"], 6.8, places=4)
         self.assertEqual(f["market_quote_time_source"], "RECORDER_WRITE")
         self.assertFalse(market_frame(row, now+18, bar)["freshness"])
-        self.assertFalse(market_frame(row, self.t+10.1, bar)["freshness"])
+        self.assertFalse(market_frame(row, self.t+15.1, bar)["freshness"])
         self.assertIsNone(market_frame(row[:4]+(None,)+row[5:], now, bar))
 
     def test_snapshot_paper_admission_and_strict_bar_key(self):

@@ -9,7 +9,7 @@ export function routes(env) {
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-export async function send_telegram_safe(env, event, chat, send=fetch, wait=sleep) {
+export async function send_telegram_safe(env, event, chat, send=fetch, wait=sleep, message_id=null) {
   let attempts=0, error='EXPIRED';
   const remaining = () => event.expires*1000-Date.now();
   for (const backoff of [1000,2000,4000,null]) {
@@ -17,16 +17,18 @@ export async function send_telegram_safe(env, event, chat, send=fetch, wait=slee
     attempts++;
     let retry=0;
     try {
-      const response = await send('https://api.telegram.org/bot'+env.TELEGRAM_BOT_TOKEN.trim()+'/sendMessage',{
+      const response = await send('https://api.telegram.org/bot'+env.TELEGRAM_BOT_TOKEN.trim()+(message_id?'/editMessageText':'/sendMessage'),{
         method:'POST', redirect:'error', signal:AbortSignal.timeout(4000),
         headers:{'content-type':'application/json'},
-        body:JSON.stringify({chat_id:chat,text:event.text,disable_notification:event.silent===true})
+        body:JSON.stringify({chat_id:chat,message_id,text:event.text,reply_markup:event.reply_markup,disable_notification:event.silent===true})
       });
       error='HTTP_'+response.status;
       if (response.status===429) retry=Number(response.headers?.get('retry-after')) || 0;
       const body=await response.json();
       if (response.status===429 || body.error_code===429)
         retry=Math.max(retry, Number(body.parameters?.retry_after)||0);
+      if (message_id && response.status===400 && /message is not modified/i.test(body.description ?? ''))
+        return {attempts,id:message_id};
       if (response.status===200 && body.ok && body.result?.message_id) {
         const dest=body.result.chat;
         if (!dest || !(String(dest.id)===chat || (dest.username && '@'+dest.username===chat)))
@@ -60,10 +62,10 @@ async function trade(db,env,event,chat,send,wait) {
   const result=await send_telegram_safe(env,event,chat,send,wait);
   if (result.id) {
     await db.query(`WITH sent AS (
-      UPDATE trinity_signal_locks SET status='SENT',tg_message_id=$2
+      UPDATE trinity_signal_locks SET status='SENT',tg_message_id=$2,last_rendered_text=$4
       WHERE signal_key=$1 RETURNING signal_key
     ) UPDATE tg_sent_events SET sent_at=now() WHERE event_key=$3 AND EXISTS (SELECT FROM sent)`,
-      [key,result.id,event.event_key]);
+      [key,result.id,event.event_key,event.text]);
   } else {
     await db.query(`WITH failed AS (
       UPDATE trinity_signal_locks SET status='FAILED' WHERE signal_key=$1 RETURNING signal_key
@@ -78,7 +80,24 @@ export async function deliver(db, env, event, send = fetch, wait = sleep) {
   const {event_key:key, symbol, text, silent, expires} = event;
   const chat = routes(env).get(symbol);
   if (!chat || !key.startsWith('trinity:'+event.date_ist+':'+symbol+':') ||
-      !text.startsWith('PAPER • '+symbol+' | ') || !(expires >= Date.now()/1000)) return;
+      !text.startsWith('OPTIONPILOT PRO | TRINITY-v2.3 DESK\n'+symbol+' • ') || /paper|demo|simulated/i.test(text) || !(expires >= Date.now()/1000)) return;
+  if (event.edit_key) {
+    const target=await db.query("SELECT tg_message_id,last_rendered_text FROM trinity_signal_locks WHERE signal_key=$1 AND symbol=$2 AND status='SENT'",[event.edit_key,symbol]);
+    const message_id=target.rows[0]?.tg_message_id;
+    if (message_id) {
+      if (target.rows[0].last_rendered_text === text) return;
+      const result=await send_telegram_safe(env,event,chat,send,wait,message_id);
+      if(result.id) {
+        // Record only a confirmed edit or Telegram's already-identical reply.
+        await db.query(`UPDATE trinity_signal_locks SET last_rendered_text=$1
+          WHERE signal_key=$2 AND tg_message_id=$3 AND status='SENT'`,[text,event.edit_key,message_id]);
+        return;
+      }
+      console.warn('[TRINITY_TG] edit failed',symbol,result.error);
+    }
+    if (!event.final) return;
+    // Missing original or uneditable card: still deliver the closing alert once.
+  }
   if (event.signal_key && event.contract?.engine) return trade(db,env,event,chat,send,wait);
   // Reserve first. Unknown network outcomes stay reserved across restarts.
   const result = await db.query('INSERT INTO tg_sent_events(event_key,symbol) VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING event_key',[key,symbol]);
@@ -88,7 +107,7 @@ export async function deliver(db, env, event, send = fetch, wait = sleep) {
     const response = await send('https://api.telegram.org/bot'+env.TELEGRAM_BOT_TOKEN.trim()+'/sendMessage',{
       method:'POST', redirect:'error', signal:AbortSignal.timeout(4000),
       headers:{'content-type':'application/json'},
-      body:JSON.stringify({chat_id:chat,text,disable_notification:silent===true})
+      body:JSON.stringify({chat_id:chat,text,reply_markup:event.reply_markup,disable_notification:silent===true})
     });
     const body = await response.json();
     const dest = body.result?.chat;
@@ -118,7 +137,7 @@ export async function start(env) {
       }
       const ist = new Date(Date.now()+19800000).toISOString();
       if (day!==ist.slice(0,10)) {day=ist.slice(0,10); cursor='0';}
-      if (ist.slice(11,16)<'09:14' || ist.slice(11,16)>'15:31') delay=30000;
+      if (ist.slice(11,16)<'08:48' || ist.slice(11,16)>'16:02') delay=30000;
       const result=await db.query("SELECT id,payload FROM trinity_events WHERE day=$1 AND id>$2 AND kind='TG_PAPER' ORDER BY id LIMIT 100",[day,cursor]);
       for (const row of result.rows) {
         await deliver(db,env,row.payload);

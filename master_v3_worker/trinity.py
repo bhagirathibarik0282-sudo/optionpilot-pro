@@ -5,9 +5,9 @@ import json
 import os
 from config import IST, EXECUTION_MODE
 
-PANIC = "ENG_A_PANIC_SKEW_1ITM"
-MWR = "MWR_ATM"
-MASTER = "Clean_Master_V3_1ITM"
+from telegram_formatter import MASTER, MWR, PANIC, ENGINE_RULES, spread_pct, spread_blocked
+
+SKEW_P50 = {"NIFTY": 2.34, "SENSEX": 2.03}
 SX = "SX_CE_RUN_SL10"
 PE = "PE_V3_FIXED_GAP"
 COST = {"NIFTY": 140, "SENSEX": 140}
@@ -61,7 +61,7 @@ def signals(f):
     if (920 <= minute <= 1500 and above
             and finite(f.get("cw_wall_oi_chg_5m_pct")) and f["cw_wall_oi_chg_5m_pct"] <= -1.5
             and finite(f.get("spot_move_2m")) and f["spot_move_2m"] > 0
-            and finite(f.get("iv_skew")) and f["iv_skew"] > (2.34 if symbol == "NIFTY" else 2.03)
+            and finite(f.get("iv_skew")) and f["iv_skew"] > SKEW_P50[symbol]
             and (symbol == "NIFTY" or minute < 945 or f.get("regime") == "REGIME_B_IMBALANCE_TREND")):
         result.append((PANIC, PANIC, "CE"))
     if 920 <= minute < 1100 and above and f.get("nw_bull_shift") is True:
@@ -172,10 +172,10 @@ def admit(s, f, signal, q, now, gap, *, recorder_paper=False):
         return "LOT_MASTER_MISMATCH"
     if key in s["positions"] or len(s["positions"]) >= 4:
         return "CAPACITY"
-    spread = (q["ask"] - q["bid"]) / q["ltp"] * 100
-    if spread > 0.40 + 1e-12:
+    spread = spread_pct(q)
+    if spread_blocked(engine, symbol, spread):
         return "SPREAD"
-    if engine == MWR and (s["counts"].get(idx, 0) or hm(now) >= 1100):
+    if engine == MWR and (s["counts"].get(idx, 0) >= ENGINE_RULES[MWR]["max_trades"] or hm(now) >= 1100):
         return "MORNING_LIMIT"
     last = s.get("entries", {}).get(idx, 0) if engine == PANIC else s["exits"].get(idx, 0)
     if engine != MWR and now - last < 900:
@@ -183,17 +183,18 @@ def admit(s, f, signal, q, now, gap, *, recorder_paper=False):
     if engine == MASTER:
         if any(p["engine"] == MASTER for p in s["positions"].values()):
             return "CORE_LOCK"
-        if s["counts"].get(idx, 0) >= 2 or s["stops"].get(idx, 0) >= 1:
+        if s["counts"].get(idx, 0) >= ENGINE_RULES[MASTER]["max_trades"] or s["stops"].get(idx, 0) >= 1:
             return "LEG_LIMIT"
     p = dict(f, engine=engine, leg=leg, side=side, strike=strike, entry_t=now,
              entry_ask=q["ask"], bid=q["bid"], peak=q["bid"], spread_pct=spread,
+             trade_no=s["counts"].get(idx, 0)+1, tick_age_s=now-q["ts"],
              entry_quote_t=q["ts"], cost_inr=COST[symbol], forced=None,
              date_ist=s["day"], signal_ist=local(f["signal_t"]).isoformat(),
              entry_ist=local(now).isoformat(), latency_ms=round((now-f["signal_t"])*1000))
     dedupe_key = signal_dedupe_key(f, signal)
     p["signal_dedupe_key"] = dedupe_key
     if recorder_paper:
-        p.update(execution_mode="PAPER", fill_source="option_snapshot_1m",
+        p.update(execution_mode="PAPER", fill_source=f.get("tick_source", "option_snapshot_1m"),
                  simulated_fill=True, entry_quote_received=q["received"])
     s.setdefault("signal_dedupe", {})[dedupe_key] = now
     s.setdefault("entries", {})[idx] = now
@@ -202,10 +203,14 @@ def admit(s, f, signal, q, now, gap, *, recorder_paper=False):
     return "OPEN"
 
 
+def execution_hold(p):
+    return 1200 if p["engine"] == PANIC else 2700 if p["leg"] == SX else 1800
+
+
 def reason(p, now):
     bid, entry, peak = p["bid"], p["entry_ask"], p["peak"]
     leg = p["leg"]
-    if bid <= entry * (0.90 if p["engine"] == MASTER else 0.85):
+    if bid <= entry * ((100 + ENGINE_RULES[p["engine"]]["sl"]) / 100):
         return "SL"
     if leg == SX and peak * 100 >= entry * 110 and bid * 100 <= peak * 93:
         return "TRAIL_DYN"
@@ -213,7 +218,7 @@ def reason(p, now):
         return "TRAIL_BE"
     if leg == PE and bid * 100 >= entry * 120 or p["engine"] == MWR and bid * 100 >= entry * 125:
         return "TGT"
-    hold = 1200 if p["engine"] == PANIC else 2700 if leg == SX else 1800
+    hold = execution_hold(p)
     if now - p["entry_t"] >= hold:
         return f"TIME_{hold//60}M"
     return None

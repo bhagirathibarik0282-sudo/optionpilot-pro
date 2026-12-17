@@ -1,8 +1,9 @@
-"""PAPER outbox. The existing supervisor owns Telegram credentials and HTTP."""
+"""PAPER outbox. The existing supervisor owns credentials and HTTP."""
 from contextlib import contextmanager
 import logging
 import time
-from trinity import EXECUTION_MODE, MASTER, PANIC, SX, PE, MWR, local, hm
+from trinity import EXECUTION_MODE, execution_hold, local, hm
+from telegram_formatter import buy, exit_now, signal_key
 
 SYMBOLS = ("NIFTY", "BANKNIFTY", "SENSEX")
 
@@ -11,6 +12,13 @@ def tier1_cw(rows, symbol, day):
     return min((r["expiry"] for r in rows if r.get("name") == symbol
                 and r.get("instrument_type") in ("CE", "PE") and r.get("expiry")
                 and 0 <= (r["expiry"] - day).days <= 7), default=None)
+
+
+def tag_trade(events, p, closing):
+    _, event = events[-1]
+    contract = {k:p[k] for k in ("engine","expiry","strike","side")}
+    contract["bar_t"] = p.get("bar_t", int(p.get("signal_t",p["entry_t"])//60)*60)
+    event.update(contract=contract, signal_key=("EXIT:" if closing else "")+signal_key({**p,**contract}))
 
 
 def alerts(state, events, now, connected, tiers, feed):
@@ -51,21 +59,16 @@ def alerts(state, events, now, connected, tiers, feed):
     for kind,p in trades:
         if kind == "EXIT":
             running += p["net_pnl_inr"]
-            emit(p["symbol"], "exit:"+identity(p), f'EXIT NOW • {label(p)}\n{p["exit_reason"]} • bid ₹{p["exit_bid"]:.2f}'
-                 f'\nNet ₹{p["net_pnl_inr"]:+.2f} • Day realized ₹{running:+.2f}')
+            emit(p["symbol"], "exit:"+identity(p), f'EXIT NOW • {label(p)}\n'+exit_now(p,running,state["day_stop"]))
+            tag_trade(events,p,True)
         elif kind == "PAPER_FILL" and not state["day_stop"]:
             ts = p["entry_quote_t"]
             if abs(now-ts)>30 or not any(identity(q)==identity(p) for q in state["positions"].values()):
                 continue
-            ask = p["entry_ask"]
-            hold = 1200 if p["engine"]==PANIC else 2700 if p["leg"]==SX else 1800
-            deadline = min(local(p["entry_t"]+hold),local(now).replace(hour=15,minute=15,second=0,microsecond=0))
-            sl = 10 if p["engine"]==MASTER else 15
-            target = "20%" if p["leg"]==PE else "25%" if p["engine"]==MWR else "none"
-            emit(p["symbol"], "buy:"+identity(p), f'BUY NOW • {label(p)}\nAsk ₹{ask:.2f} • max (+1%) ₹{ask*1.01:.2f}'
-                 f'\nReference SL (-15%) ₹{ask*.85:.2f} • target (+25%) ₹{ask*1.25:.2f}'
-                 f'\nEngine SL -{sl}% • fixed target {target} • exit by {deadline:%H:%M:%S} IST or earlier'
-                 f'\nQuote age {now-ts:.1f}s', until=min(ts+30,deadline.timestamp()))
+            deadline = min(local(p["entry_t"]+execution_hold(p)),local(now).replace(hour=15,minute=15,second=0,microsecond=0))
+            emit(p["symbol"], "buy:"+identity(p), f'BUY NOW • {label(p)}\n'+buy(p,running,now-ts,deadline),
+                 until=min(ts+30,deadline.timestamp()))
+            tag_trade(events,p,False)
     for p in state["positions"].values():
         uid = identity(p)
         ts = p.get("exit_quote_t",p["entry_quote_t"])

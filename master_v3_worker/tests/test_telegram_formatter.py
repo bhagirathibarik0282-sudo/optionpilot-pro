@@ -278,3 +278,88 @@ def test_live_gate_never_substitutes_recorder_for_missing_tick():
     )
     assert events[0][1]["decision"] == "CANDIDATE_QUOTE_STALE_OR_MISSING"
     assert not state.get("pending")
+
+
+@pytest.mark.parametrize("engine,leg,minutes,target", [
+    (MASTER, "PE_V3_FIXED_GAP", 30, 120),
+    (MASTER, "SX_CE_RUN_SL10", 45, None),
+    (MWR, "H2A_MAX1_AM", 30, 125),
+    (PANIC, PANIC, 20, None),
+])
+def test_paper_deadline_and_target_match_real_exits(engine, leg, minutes, target):
+    from trinity import execution_hold, reason
+
+    p = dict(F, engine=engine, leg=leg, entry_t=T, entry_ask=100, bid=100, peak=100)
+    msg = buy(p, 0, 1, NOW)
+    assert f"hold limit {minutes}m" in msg
+    assert execution_hold(p) == minutes * 60
+    assert reason(p, T + minutes * 60 - 1) is None
+    assert reason(p, T + minutes * 60) == f"TIME_{minutes}M"
+    if target is None:
+        assert "PAPER no fixed TGT" in msg
+        assert reason(dict(p, bid=130, peak=130), T + 1) is None
+    else:
+        assert f"PAPER TGT ₹{target}.00" in msg
+        assert reason(dict(p, bid=target, peak=target), T + 1) == "TGT"
+
+
+@pytest.mark.parametrize("engine,changes,reason", [
+    (MWR, {"spot": 80000}, "SPOT_LE_VWAP"),
+    (PANIC, {"iv_skew": 2.02}, "SKEW_BELOW_P50"),
+    (MASTER, {"dte": 2}, "CONTRACT_INELIGIBLE"),
+])
+def test_no_signal_event_payload(engine, changes, reason):
+    events = []
+    Trinity().decide(initial(), events, dict(F, **changes), (engine,), {})
+    kind, payload = events[0]
+    assert kind == "DECISION"
+    assert payload["decision"] == "NO_SIGNAL"
+    assert payload["skip_reason"] == reason
+
+
+def test_canonical_vwap_survives_feature_and_causal_overrides(monkeypatch):
+    from datetime import timedelta
+    from unittest.mock import Mock
+    from trinity_recorder import market_frame
+
+    runner = Trinity()
+    day = NOW.date()
+    row = (80010, 80000, True, None, NOW - timedelta(seconds=53), None,
+           "snapshot", "H1_RUNTIME_BRIDGE_V1")
+    frame = market_frame(row, T, T-60)
+    assert frame["bar_flush_s"] == 53 and frame["freshness"]
+    monkeypatch.setattr(runner, "recover", Mock())
+    monkeypatch.setattr("trinity_runtime.read_range", lambda *a: [(T-60, row, {}, {})])
+    monkeypatch.setattr("trinity_runtime.time.time", lambda: T)
+    monkeypatch.setattr("trinity_runtime.update_frame",
+                        lambda *a: (frame, {"vwap": 1, "spot": 1, "atm": 80000}))
+    seen = []
+    monkeypatch.setattr(runner, "decide", lambda s,e,f,engines,*a:
+                        seen.extend((engine,f["spot"],f["vwap"]) for engine in engines))
+    item = (day+timedelta(days=7), day+timedelta(days=14), day)
+    quotes = {("SENSEX", F["expiry"], 80000, "CE"):
+              dict(ts=T, received=T, ask=100, bid=100, ltp=100, oi=10)}
+    runner.evaluate(None, initial(), [], quotes, {"vwap": 2, "future_vwap": 3},
+                    item, dict(F), T, {})
+    assert seen == [(engine, 80010, 80000) for engine in (PANIC, MWR, MASTER)]
+
+
+def test_retry_after_beyond_quote_expiry_stops_delivery():
+    relay("""
+        event.expires=Date.now()/1000+10;
+        const limited=async()=>({status:429,json:async()=>({parameters:{retry_after:60}})});
+        assert.deepEqual(await send_telegram_safe(env,event,'22',limited,wait),
+                         {attempts:1,error:'EXPIRED'});
+        assert.deepEqual(waits,[]);
+    """)
+
+
+@pytest.mark.parametrize("engine,sl,tgt", [
+    (MASTER, "90.05", "120.06"),
+    (MWR, "85.04", "125.06"),
+    (PANIC, "85.04", "125.06"),
+])
+def test_fractional_alert_prices(engine, sl, tgt):
+    msg = buy(dict(F, engine=engine, leg=engine, entry_ask=100.05), 0, 15, NOW)
+    assert f"₹{sl}" in msg and f"₹{tgt}" in msg
+    assert "Max Buy (+1%) ₹101.05" in msg

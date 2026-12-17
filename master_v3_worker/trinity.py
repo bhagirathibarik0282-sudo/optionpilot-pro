@@ -5,11 +5,10 @@ import json
 import os
 from config import IST, EXECUTION_MODE
 
-from telegram_formatter import MASTER, MWR, PANIC, ENGINE_RULES, spread_pct, spread_blocked
+from telegram_formatter import (MASTER, MWR, PANIC, SX, PE, ENGINE_RULES,
+                                paper_limits, spread_pct, spread_blocked)
 
 SKEW_P50 = {"NIFTY": 2.34, "SENSEX": 2.03}
-SX = "SX_CE_RUN_SL10"
-PE = "PE_V3_FIXED_GAP"
 COST = {"NIFTY": 140, "SENSEX": 140}
 STEP = {"NIFTY": 50, "SENSEX": 100}
 
@@ -204,7 +203,7 @@ def admit(s, f, signal, q, now, gap, *, recorder_paper=False):
 
 
 def execution_hold(p):
-    return 1200 if p["engine"] == PANIC else 2700 if p["leg"] == SX else 1800
+    return paper_limits(p)[0] * 60
 
 
 def reason(p, now):
@@ -216,7 +215,8 @@ def reason(p, now):
         return "TRAIL_DYN"
     if leg == PE and peak * 100 >= entry * 112 and bid <= entry:
         return "TRAIL_BE"
-    if leg == PE and bid * 100 >= entry * 120 or p["engine"] == MWR and bid * 100 >= entry * 125:
+    _, target = paper_limits(p)
+    if target is not None and bid * 100 >= entry * (100 + target):
         return "TGT"
     hold = execution_hold(p)
     if now - p["entry_t"] >= hold:

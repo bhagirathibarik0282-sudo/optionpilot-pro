@@ -322,7 +322,9 @@ class Trinity:
         decision_t = time.time()
         f.update(signal_t=decision_t, signal_ist=local(decision_t).isoformat())
         if features:
-            f.update(features)
+            # Keep recorder identity and canonical VWAP authoritative even
+            # when a feature builder returns overlapping keys.
+            f.update({k: v for k, v in features.items() if k not in frame})
             self.decide(state, events, f, (PANIC, MWR), cw, quotes)
         else:
             events.append(("REJECT", dict(f, decision="NO_COMMON_ATM")))
@@ -339,7 +341,8 @@ class Trinity:
         if not book:
             ages = [now - q["ts"] for _, q in side_quotes]
             fresh_count = sum(abs(age) <= 30 for age in ages)
-            events.append(("REJECT", dict(f, engine=MASTER, decision="EMPTY_BOOK",
+            stale = {"skip_reason": "QAGE_GT_30S"} if ages and not fresh_count else {}
+            events.append(("REJECT", dict(f, engine=MASTER, decision="EMPTY_BOOK", **stale,
                                           book_quotes_seen=len(side_quotes),
                                           book_quotes_within_age_limit=fresh_count,
                                           book_min_signed_age_seconds=min(ages, default=None),

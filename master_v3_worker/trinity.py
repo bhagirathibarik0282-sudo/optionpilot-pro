@@ -2,7 +2,6 @@
 from datetime import datetime, timedelta
 from math import isfinite
 import json
-import os
 from desk_rules import get_allowed_lots, gate, buy_zone, HARD_STOP_PNL, fresh_option
 from config import IST, EXECUTION_MODE
 
@@ -105,11 +104,32 @@ def quote_ok(q, now):
                 and finite(q.get("ltp")) and q["ltp"] > 0)
 
 
+DUPLICATE_REASON = "DUPLICATE_COOLDOWN_LOCK"
+COOLDOWN_SECONDS = 15 * 60
+
+
 def signal_dedupe_key(f, signal):
     engine, _, side = signal
+    strike = strike_for(engine, f["symbol"], side, f["atm"])
     return json.dumps([local(f["signal_t"]).date().isoformat(), engine, f["symbol"],
-                       f["expiry"], strike_for(engine, f["symbol"], side, f["atm"]), side],
-                      separators=(",", ":"))
+                       side, float(strike)], separators=(",", ":"))
+
+
+def last_signal(history, key):
+    # Upgrade persisted pre-v2.3 keys without losing a still-active lock.
+    latest = history.get(key)
+    for old, stamp in list(history.items()):
+        if not old.startswith("["):
+            continue
+        parts = json.loads(old)
+        if len(parts) == 6:
+            day, engine, symbol, _, strike, side = parts
+            canonical = json.dumps([day, engine, symbol, side, float(strike)], separators=(",", ":"))
+            history[canonical] = max(history.get(canonical, stamp), stamp)
+            del history[old]
+            if canonical == key:
+                latest = history[canonical]
+    return latest
 
 
 def signal_bar_key(f, signal):
@@ -128,17 +148,14 @@ def dedupe_reason(s, f, signal, now, include_pending=False):
                                for pf, ps in s.get("pending", [])):
         return "DEDUPED_PENDING"
     key = signal_dedupe_key(f, signal)
-    last = s.get("signal_dedupe", {}).get(key)
+    last = last_signal(s.get("signal_dedupe", {}), key)
     if include_pending:
         if signal_bar_key(f, signal) in s.get("signal_bars", {}):
             return "DEDUPED_BAR"
-        seen = s.get("signal_seen", {}).get(key)
+        seen = last_signal(s.get("signal_seen", {}), key)
         if seen is not None:
             last = seen if last is None else max(last, seen)
-    cooldown = float(os.getenv("TRINITY_SIGNAL_COOLDOWN_SECONDS", "900"))
-    if not isfinite(cooldown) or cooldown < 0:
-        raise ValueError("invalid TRINITY_SIGNAL_COOLDOWN_SECONDS")
-    if last is not None and now - last < cooldown:
+    if last is not None and now - last < COOLDOWN_SECONDS:
         return "COOLDOWN_SKIP"
     return None
 
@@ -187,7 +204,7 @@ def admit(s, f, signal, q, now, gap, *, recorder_paper=False):
     if engine == MWR and (s["counts"].get(idx, 0) >= ENGINE_RULES[MWR]["max_trades"] or hm(now) >= 1100):
         return "MORNING_LIMIT"
     last = s.get("entries", {}).get(idx, 0) if engine == PANIC else s["exits"].get(idx, 0)
-    if engine != MWR and now - last < 900:
+    if engine != MWR and now - last < COOLDOWN_SECONDS:
         return "COOLDOWN"
     if engine == MASTER:
         if any(p["engine"] == MASTER for p in s["positions"].values()):

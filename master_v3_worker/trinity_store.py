@@ -41,6 +41,9 @@ class Ledger:
         with self.connection() as cur:
             # Verify the recorder database before creating audit tables.
             cur.execute("SELECT minute_bucket, freshness_status, vwap FROM market_snapshot_1m LIMIT 0")
+            # Serialize overlapping Railway boots. All DDL commits with the
+            # ledger initialization or rolls back before the worker is armed.
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext('trinity.desk.schema'))")
             cur.execute("""CREATE TABLE IF NOT EXISTS trinity_risk_state
                         (id integer PRIMARY KEY CHECK (id = 1), state jsonb NOT NULL)""")
             cur.execute("""CREATE TABLE IF NOT EXISTS trinity_events
@@ -50,6 +53,38 @@ class Ledger:
             cur.execute("""CREATE TABLE IF NOT EXISTS trinity_manual_feedback(
                 signal_key text PRIMARY KEY, day date NOT NULL, status text NOT NULL CHECK(status IN ('ZONE','LATE','MISSED')),
                 actor bigint NOT NULL, recorded_at timestamptz NOT NULL DEFAULT now(),slippage_inr numeric,fill_price numeric)""")
+            cur.execute("""ALTER TABLE trinity_daily_journal
+                        ADD COLUMN IF NOT EXISTS day date,
+                        ADD COLUMN IF NOT EXISTS payload jsonb""")
+            cur.execute("""ALTER TABLE trinity_manual_feedback
+                        ADD COLUMN IF NOT EXISTS signal_key text,
+                        ADD COLUMN IF NOT EXISTS day date,
+                        ADD COLUMN IF NOT EXISTS status text CHECK(status IN ('ZONE','LATE','MISSED')),
+                        ADD COLUMN IF NOT EXISTS actor bigint,
+                        ADD COLUMN IF NOT EXISTS recorded_at timestamptz DEFAULT now(),
+                        ADD COLUMN IF NOT EXISTS slippage_inr numeric,
+                        ADD COLUMN IF NOT EXISTS fill_price numeric""")
+            # ON CONFLICT requires a unique key even on an earlier partial schema.
+            for relation, column in (("trinity_daily_journal", "day"),
+                                     ("trinity_manual_feedback", "signal_key")):
+                cur.execute("""SELECT 1 FROM pg_index i JOIN pg_attribute a
+                            ON a.attrelid=i.indrelid AND a.attnum=i.indkey[0]
+                            WHERE i.indrelid=%s::regclass AND a.attname=%s AND i.indisunique
+                              AND i.indisvalid AND i.indimmediate AND i.indnkeyatts=1
+                              AND i.indpred IS NULL""", (relation,column))
+                if not cur.fetchone():
+                    cur.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {relation}_{column}_unique ON {relation}({column})")
+            cur.execute("""CREATE TABLE IF NOT EXISTS trinity_signal_locks(
+                        signal_key text PRIMARY KEY, engine text NOT NULL, symbol text NOT NULL,
+                        created_at timestamptz NOT NULL DEFAULT now(), status text NOT NULL,
+                        tg_message_id bigint, last_rendered_text text)""")
+            cur.execute("""ALTER TABLE trinity_signal_locks
+                        ADD COLUMN IF NOT EXISTS tg_message_id bigint,
+                        ADD COLUMN IF NOT EXISTS last_rendered_text text""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS telegram_failed_queue(
+                        id bigserial PRIMARY KEY, chat_id text NOT NULL, payload_json jsonb NOT NULL,
+                        attempt_count integer NOT NULL, last_error text,
+                        next_retry_at timestamptz NOT NULL, created_at timestamptz NOT NULL DEFAULT now())""")
             cur.execute("CREATE INDEX IF NOT EXISTS trinity_events_day ON trinity_events(day,id)")
             cur.execute("INSERT INTO trinity_risk_state VALUES (1,%s) ON CONFLICT DO NOTHING",
                         (Json(initial()),))

@@ -27,7 +27,7 @@ export async function send_telegram_safe(env, event, chat, send=fetch, wait=slee
       const body=await response.json();
       if (response.status===429 || body.error_code===429)
         retry=Math.max(retry, Number(body.parameters?.retry_after)||0);
-      if (message_id && response.status===400 && body.description?.includes('message is not modified'))
+      if (message_id && response.status===400 && /message is not modified/i.test(body.description ?? ''))
         return {attempts,id:message_id};
       if (response.status===200 && body.ok && body.result?.message_id) {
         const dest=body.result.chat;
@@ -62,10 +62,10 @@ async function trade(db,env,event,chat,send,wait) {
   const result=await send_telegram_safe(env,event,chat,send,wait);
   if (result.id) {
     await db.query(`WITH sent AS (
-      UPDATE trinity_signal_locks SET status='SENT',tg_message_id=$2
+      UPDATE trinity_signal_locks SET status='SENT',tg_message_id=$2,last_rendered_text=$4
       WHERE signal_key=$1 RETURNING signal_key
     ) UPDATE tg_sent_events SET sent_at=now() WHERE event_key=$3 AND EXISTS (SELECT FROM sent)`,
-      [key,result.id,event.event_key]);
+      [key,result.id,event.event_key,event.text]);
   } else {
     await db.query(`WITH failed AS (
       UPDATE trinity_signal_locks SET status='FAILED' WHERE signal_key=$1 RETURNING signal_key
@@ -82,11 +82,17 @@ export async function deliver(db, env, event, send = fetch, wait = sleep) {
   if (!chat || !key.startsWith('trinity:'+event.date_ist+':'+symbol+':') ||
       !text.startsWith('OPTIONPILOT PRO | TRINITY-v2.3 DESK\n'+symbol+' • ') || /paper|demo|simulated/i.test(text) || !(expires >= Date.now()/1000)) return;
   if (event.edit_key) {
-    const target=await db.query("SELECT tg_message_id FROM trinity_signal_locks WHERE signal_key=$1 AND symbol=$2 AND status='SENT'",[event.edit_key,symbol]);
+    const target=await db.query("SELECT tg_message_id,last_rendered_text FROM trinity_signal_locks WHERE signal_key=$1 AND symbol=$2 AND status='SENT'",[event.edit_key,symbol]);
     const message_id=target.rows[0]?.tg_message_id;
     if (message_id) {
+      if (target.rows[0].last_rendered_text === text) return;
       const result=await send_telegram_safe(env,event,chat,send,wait,message_id);
-      if(result.id)return;
+      if(result.id) {
+        // Record only a confirmed edit or Telegram's already-identical reply.
+        await db.query(`UPDATE trinity_signal_locks SET last_rendered_text=$1
+          WHERE signal_key=$2 AND tg_message_id=$3 AND status='SENT'`,[text,event.edit_key,message_id]);
+        return;
+      }
       console.warn('[TRINITY_TG] edit failed',symbol,result.error);
     }
     if (!event.final) return;

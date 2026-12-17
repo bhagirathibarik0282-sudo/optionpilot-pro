@@ -3,7 +3,8 @@
 import logging
 import time
 from datetime import datetime, timedelta
-from threading import Thread
+from concurrent.futures import Future
+from threading import Thread, Lock
 from config import IST
 from desk_rules import fresh_spot, fresh_option, valid
 
@@ -26,7 +27,7 @@ def update_spot(worker, symbol, tick, now, rest=False):
         return
     with worker.lock:
         prev = worker.spots.get(symbol)
-        if prev and stamp < prev[1]:
+        if prev and (stamp < prev[1] or (rest and now <= prev[2])):
             return
         if not prev or prev[0] != value or now - prev[2] > 15:
             worker.changed[symbol] = now
@@ -51,19 +52,88 @@ def needs_rest(now, db_ts, q):
     )
 
 
+class QuoteCache:
+    """Coalesce overlapping REST requests within one authenticated worker."""
+
+    def __init__(self, clock=time.monotonic, sleep=time.sleep):
+        self.clock = clock
+        self.sleep = sleep
+        self.lock = Lock()
+        self.cache = {}
+        self.pending = {}
+        self.next_call = 0.0
+        self.blocked_until = 0.0
+
+    def fetch(self, kite, names, on_request):
+        now = self.clock()
+        flight = Future()
+        owned, waiting, result = [], set(), {}
+        with self.lock:
+            for name in dict.fromkeys(names):
+                cached = self.cache.get(name)
+                if cached and now < cached[0]:
+                    result[name] = cached[1]
+                elif name in self.pending:
+                    waiting.add(self.pending[name])
+                elif now >= self.blocked_until:
+                    self.pending[name] = flight
+                    owned.append(name)
+            if owned:
+                start = max(now, self.next_call)
+                self.next_call = start + 1.05
+        if owned:
+            try:
+                if start > now:
+                    self.sleep(start - now)
+                if self.clock() < self.blocked_until:
+                    fresh = {}
+                else:
+                    on_request()
+                    quotes = kite.quote(owned)
+                    received = time.time()
+                    fresh = {k: (quotes[k], received) for k in owned if k in quotes}
+                result.update(fresh)
+                with self.lock:
+                    until = self.clock() + 3.0
+                    for name in owned:
+                        self.cache[name] = (until, fresh.get(name))
+                    flight.set_result(fresh)
+            except Exception:
+                # Back off on a rejected or failed request, including HTTP 429.
+                with self.lock:
+                    self.blocked_until = self.clock() + 3.0
+                    flight.set_result({})
+                raise
+            finally:
+                with self.lock:
+                    for name in owned:
+                        self.pending.pop(name)
+        for other in waiting:
+            result.update(other.result(timeout=4))
+        return {n: result[n] for n in names if result.get(n)}
+
+
 def refresh(worker, rt, symbol, keys, now):
     names = {worker.instruments[k]: k for k in keys if k in worker.instruments}
     instruments = [SPOT[symbol], *names]
     if not fresh_spot(worker.spots.get("INDIA VIX"), now):
         instruments.append(SPOT["INDIA VIX"])
-    worker.rest_count[symbol] = worker.rest_count.get(symbol, 0) + 1
-    result = rt.kite.quote(instruments)
-    received = time.time()
+    cache = worker.quote_cache
+
+    def count():
+        worker.rest_count[symbol] = worker.rest_count.get(symbol, 0) + 1
+
+    result = cache.fetch(rt.kite, instruments, count)
+    if cache is not worker.quote_cache:
+        return
     for name in (symbol, "INDIA VIX"):
         if SPOT[name] in result:
-            update_spot(worker, name, result[SPOT[name]], received, True)
+            sample, received = result[SPOT[name]]
+            update_spot(worker, name, sample, received, True)
     for name, key in names.items():
-        tick = result.get(name, {})
+        if name not in result:
+            continue
+        tick, received = result[name]
         # Do not renew an old REST cache by assigning a new receipt timestamp.
         stamp = epoch(tick.get("timestamp") or tick.get("exchange_timestamp"), True)
         if not stamp or abs(received - stamp) > (25 if symbol == "SENSEX" else 15):

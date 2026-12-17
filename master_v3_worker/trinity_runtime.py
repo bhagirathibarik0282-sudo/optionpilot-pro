@@ -2,7 +2,7 @@
 import logging
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from desk_feed import frozen, refresh, needs_rest
+from desk_feed import frozen, refresh, needs_rest, QuoteCache
 from desk_rules import fresh_option, fresh_spot, gate
 import threading
 import time
@@ -14,7 +14,7 @@ from trinity import (COST, MASTER, MWR, PANIC, admit, hm, local,
 from trinity_store import Ledger
 from telegram_3ch_notifier import notified
 from trinity_recorder import hydrate, read_range, update_frame
-from trinity import eligible, finite, SKEW_P50
+from trinity import eligible, finite, SKEW_P50, DUPLICATE_REASON
 from telegram_formatter import spread_pct, spread_blocked
 
 
@@ -53,11 +53,13 @@ class Trinity:
         self.boot, self.prior, self.changed, self.health = {}, {}, {}, {}
         self.db_time, self.instruments, self.index_tokens = {}, {}, {}
         self.rest_count, self.last_rest, self.rest_jobs = {}, {}, {}
+        self.quote_cache = QuoteCache()
         self.rest_pool = ThreadPoolExecutor(max_workers=3)
         self.rt = None
 
     def reset(self):
         with self.lock:
+            self.quote_cache = QuoteCache()
             self.quotes.clear()
             self.instruments.clear()
             self.boot.clear()
@@ -83,7 +85,7 @@ class Trinity:
         key = (symbol, meta["expiry"], meta["strike"], meta["side"])
         with self.lock:
             previous = self.quotes.get(key)
-            if previous and previous["received"] > now:
+            if previous and (previous["received"] > now or (q["source"]=="REST" and previous.get("source")=="REST" and previous["received"]==now)):
                 return
             self.quotes[key] = q
             if hm(now) < 1515 and hm(now) >= 1514:
@@ -266,16 +268,13 @@ class Trinity:
                     events.append(("DECISION",dict(f,decision="NO_SIGNAL",skip_reason=why)))
                     continue
                 f["paper_snapshot_quote"]=dict(q,ts=q["received"],quote_age_seconds=f["tick_age_s"])
-                events.append(("SIGNAL",{k:v for k,v in f.items() if k!="paper_snapshot_quote"}))
-                state.setdefault("signal_seen",{})[f["signal_dedupe_key"]]=now
-                state.setdefault("signal_bars",{})[f["signal_bar_key"]]=True
             snapshot_quote = f.pop("paper_snapshot_quote", None)
             q = snapshot_quote if snapshot_quote is not None else quotes.get((sym, f["expiry"], strike, side))
             f["signal_dedupe_key"] = signal_dedupe_key(f, sig)
             duplicate = dedupe_reason(state, f, sig, now)
             if duplicate:
                 events.append(("DECISION", dict(f, engine=engine, leg=leg, side=side,
-                                                strike=strike, decision=duplicate)))
+                                                strike=strike, decision=duplicate, skip_reason=DUPLICATE_REASON)))
                 continue
             if snapshot_quote is None and now < f["feature_minute"] + 60 and (not q or min(q["ts"], q.get("received", q["ts"])) <= f["signal_t"]):
                 state.setdefault("pending", []).append((f, sig))
@@ -290,7 +289,13 @@ class Trinity:
             else:
                 decision = admit(state, f, sig, q, now, gap,
                                  recorder_paper=snapshot_quote is not None)
+            if f.get("desk_v23") and decision not in ("COOLDOWN", "COOLDOWN_SKIP", "DEDUPED_ACTIVE_POSITION"):
+                events.append(("SIGNAL", dict(f)))
+                state.setdefault("signal_seen", {})[f["signal_dedupe_key"]] = now
+                state.setdefault("signal_bars", {})[f["signal_bar_key"]] = True
             record = dict(f, engine=engine, leg=leg, side=side, strike=strike, decision=decision)
+            if decision in ("COOLDOWN", "COOLDOWN_SKIP", "DEDUPED_ACTIVE_POSITION"):
+                record["skip_reason"] = DUPLICATE_REASON
             if decision in ("STALE_QUOTE_ENTRY_BLOCK","AFTER_1345_CUTOFF","VIX_LT_13_5","CE_DEEP_BELOW_VWAP_LT_025","V3_SENSEX_SHADOW_ONLY","SENSEX_MWR_SPREAD_GT_040","DAILY_BREAKER"):
                 record.update(decision="NO_SIGNAL",skip_reason=decision)
             if q:
@@ -440,7 +445,7 @@ class Trinity:
                              signal_bar_key=signal_bar_key(f, sig))
             duplicate = dedupe_reason(state, f, sig, f["signal_t"], include_pending=True)
             if duplicate:
-                events.append(("DECISION", dict(candidate, decision=duplicate)))
+                events.append(("DECISION", dict(candidate, decision=duplicate, skip_reason=DUPLICATE_REASON)))
                 continue
             if f.get("desk_v23"):
                 cur_greeks=(book.get((strike,side)) or {}).get("greeks")

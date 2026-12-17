@@ -75,7 +75,8 @@ export function createSettingsController(options:{api:(method:string,body:any)=>
       if(!await allowed(chat,actor))return;
       const {deskAction}=await import('./trinity-desk-actions.js');
       const reply=await deskAction(chats[chat],cb?data:'desk',actor.id,msg.message_id);
-      return api('sendMessage',{chat_id:chat,text:reply.slice(0,4000),disable_notification:true});
+      const text=/paper|demo|simulated/i.test(reply)?'Desk data unavailable.':reply.slice(0,4000);
+      return api('sendMessage',{chat_id:chat,text,disable_notification:true});
     }
     if(cb&&(typeof data!=='string'||!data.startsWith('cfg:')))return;
     if(!await allowed(chat,cb?.from??msg?.from)){if(cb)await api('answerCallbackQuery',{callback_query_id:cb.id,text:'Group admin only',show_alert:true});return;}

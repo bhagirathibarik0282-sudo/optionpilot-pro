@@ -65,6 +65,9 @@ def telegram_call(method: str, params: dict[str, Any], timeout: int) -> tuple[An
 
 
 def tg_send(msg: str) -> bool:
+    if any(word in msg.casefold() for word in ("paper", "demo", "simulated")):
+        logger.warning("Rejected invalid Telegram text")
+        return False
     if getattr(globals().get("rt"),"trinity",None) or not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
         return False
     _, error = telegram_call(
@@ -416,8 +419,8 @@ class WorkerRuntime:
         if self.kws:
             try:
                 self.kws.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Previous ticker close failed: %s", type(exc).__name__)
         with self.causal_lock:
             self.causal.mark_interruption(time.time())
             self.token_to_meta = token_to_meta
@@ -435,7 +438,7 @@ class WorkerRuntime:
             self.connected = True
             if self.trinity: return
             tg_send(
-                f"✅ <b>Clean Master V3 Connected</b> ({EXECUTION_MODE} mode)\n"
+                f"✅ <b>Clean Master V3 Connected</b> (MODEL)\n"
                 f"User: {profile.get('user_name', 'OK')} | Tokens: {len(tokens)}\n"
                 f"Auto Lots: NIFTY={self.engine.live_lot_sizes['NIFTY']} | SENSEX={self.engine.live_lot_sizes['SENSEX']}\n"
                 f"Expiries: {self.active_expiry}"
@@ -499,11 +502,11 @@ class WorkerRuntime:
         self.kws.on_ticks = on_ticks
         self.kws.on_close = on_close
         self.kws.connect(threaded=True)
-        return f"Connected ({len(tokens)} tokens, mode={EXECUTION_MODE})."
+        return f"Connected ({len(tokens)} tokens, MODEL)."
 
     def send_eod_telegram(self, day: str) -> None:
         if self.trinity:
-            tg_send(f"TRINITY PAPER {day}: {self.trinity.status} {PUBLIC_BASE_URL}/eod/trinity/csv?d={day}")
+            tg_send(f"TRINITY DESK {day} {PUBLIC_BASE_URL}/eod/trinity/csv?d={day}")
             return
         rows = get_trades_by_date(day)
         core = [r for r in rows if r["execution_mode"] != "SHADOW"]
@@ -512,7 +515,7 @@ class WorkerRuntime:
         s_net = sum(r["pnl_real_1l"] for r in shad)
         link = f"\nDashboard: {PUBLIC_BASE_URL}/eod?d={day}" if PUBLIC_BASE_URL else ""
         tg_send(
-            f"📋 <b>Clean Master V3 EOD ({day} — {EXECUTION_MODE})</b>\n"
+            f"📋 <b>Clean Master V3 EOD ({day} — MODEL)</b>\n"
             f"Core 2-Leg: <b>{len(core)} trades | ₹{c_net:+,.1f}</b>\n"
             f"Shadow PM CE: <b>{len(shad)} trades | ₹{s_net:+,.1f}</b>{link}"
         )
@@ -566,13 +569,13 @@ class WorkerRuntime:
                     changed = True
                     if a["action"] == "ENTRY":
                         p = a["pos"]
-                        tg_send(f"🟢 <b>[{a['mode']}] ENTRY {p['leg']}</b>\n{p['symbol']} {int(p['strike'])}{p['side']} (qty {p['qty']}) @ {p['entry_ask']:.2f} ({p['signal']})")
+                        tg_send(f"🟢 <b>[MODEL] ENTRY {p['leg']}</b>\n{p['symbol']} {int(p['strike'])}{p['side']} (qty {p['qty']}) @ {p['entry_ask']:.2f} ({p['signal']})")
                     elif a["action"] == "EXIT":
                         tr = a["trade"]
                         save_trade(tr)
                         icon = "✅" if tr["pnl_real_1l"] > 0 else "🔴"
                         tg_send(
-                            f"{icon} <b>[{tr['execution_mode']}] EXIT {tr['leg']}</b> ({tr['exit_reason']})\n"
+                            f"{icon} <b>[MODEL] EXIT {tr['leg']}</b> ({tr['exit_reason']})\n"
                             f"{tr['symbol']} {int(tr['strike'])}{tr['side']} | {tr['entry_ask']:.2f} → {tr['exit_bid']:.2f}\n"
                             f"Net Real: <b>₹{tr['pnl_real_1l']:+,.1f}</b>"
                         )
@@ -583,41 +586,6 @@ class WorkerRuntime:
 
 
 rt = WorkerRuntime()
-
-
-def trinity_ops_loop() -> None:
-    # Outbound-only credentials. This service never polls the operations bot.
-    token = os.getenv("TRINITY_OPS_BOT_TOKEN")
-    chat = os.getenv("TRINITY_OPS_CHAT_ID")
-    last = {}
-    while True:
-        now = time.monotonic()
-        ledger = rt.trinity.ledger
-        issues = []
-        if rt.trinity.status.startswith("PAPER_PAUSED"):
-            issues.append(rt.trinity.status)
-        clock = datetime.now(IST)
-        in_session = 915 <= clock.hour * 100 + clock.minute <= 1515
-        if ledger and in_session and ledger.day == clock.date().isoformat():
-            issues.extend(f"{symbol} {reason}" for symbol, reason in ledger.latest.items()
-                          if reason in {"MISSING_MARKET_MINUTE", "NO_COMMON_ATM"})
-        if in_session and rt.oldest_candle_gap:
-            issues.append("CAUSAL_CANDLE_GAP")
-        for issue in issues:
-            if now < last.get(issue, 0):
-                continue
-            last[issue] = now + 900
-            logger.warning("TRINITY PAPER operations: %s", issue)
-            if token and chat:
-                try:
-                    result = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
-                                           json={"chat_id": chat, "text": f"TRINITY PAPER operations: {issue}"},
-                                           timeout=5)
-                    if not result.ok:
-                        logger.warning("TRINITY operations delivery HTTP %s", result.status_code)
-                except requests.RequestException:
-                    logger.warning("TRINITY operations delivery unavailable")
-        time.sleep(60)
 
 
 def telegram_poll_loop() -> None:
@@ -672,14 +640,14 @@ def telegram_poll_loop() -> None:
                     with rt.trinity.ledger.transaction() as (_, portfolio, _events):
                         if command != "/status":
                             portfolio["manual"] = command != "/resume"
-                        status = (f"TRINITY PAPER | Open {len(portfolio['positions'])} | "
+                        status = (f"TRINITY DESK | Open {len(portfolio['positions'])} | "
                                   f"Day realized {portfolio['daily']:.2f} | Daily halt {portfolio['day_stop']} | "
                                   f"Weekly halt {portfolio['week_stop']} | Manual pause {portfolio['manual']}")
                     tg_send(status)
                     continue
                 if txt.startswith("/status"):
                     sent = tg_send(
-                        f"📊 <b>Clean Master V3 Status (v2)</b>\nMode: <b>{EXECUTION_MODE}</b> | Connected: {rt.connected}\n"
+                        f"📊 <b>Clean Master V3 Status (v2)</b>\nMode: <b>MODEL</b> | Connected: {rt.connected}\n"
                         f"Paused: {rt.engine.paused} | Killed: {rt.engine.killed} | Day Core PnL: ₹{rt.engine.daily_core_pnl:+,.1f}\n"
                         f"Core Open: {rt.engine.core_pos['leg'] if rt.engine.core_pos else 'None'} | "
                         f"Shadow Open: {rt.engine.shadow_pos['leg'] if rt.engine.shadow_pos else 'None'}\n"
@@ -748,7 +716,7 @@ def on_startup() -> None:
             tg_send(f"⚠️ Startup Kite login failed (tap /login): {e}")
     else:
         tg_send(
-            f"ℹ️ Clean Master V3 v2 ({EXECUTION_MODE}) booted{' (state restored)' if restored else ''}.\n"
+            f"ℹ️ Clean Master V3 v2 (MODEL) booted{' (state restored)' if restored else ''}.\n"
             f"Tap to connect Kite: {kite_login_url()}"
         )
     if rt.trinity:
@@ -771,7 +739,7 @@ def health() -> dict[str, Any]:
             "trinity_session_counts_since_start": ledger.counts if ledger else {},
             "trinity_count_date": ledger.day if ledger else None,
             "oldest_missing_candle_end": rt.oldest_candle_gap,
-            "trinity_ops_configured": bool(os.getenv("TRINITY_OPS_BOT_TOKEN") and os.getenv("TRINITY_OPS_CHAT_ID")),
+            "trinity_alert_route": "supervisor" if rt.trinity else "legacy",
             "ok": True, "version": "v2_FINAL", "mode": EXECUTION_MODE, "connected": rt.connected, "last_tick_ist": rt.last_tick_ist,
             "session_status": rt.session_status, "trinity": rt.trinity.status if rt.trinity else "OFF"}
 

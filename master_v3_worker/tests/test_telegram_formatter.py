@@ -222,7 +222,7 @@ def test_claim_and_queue():
           await db.query(`
             CREATE TEMP TABLE tg_sent_events(event_key text primary key,symbol text,sent_at timestamptz);
             CREATE TEMP TABLE trinity_signal_locks(signal_key text primary key,engine text not null,
-              symbol text not null,created_at timestamptz not null,status text not null,tg_message_id bigint);
+              symbol text not null,created_at timestamptz not null,status text not null,tg_message_id bigint,last_rendered_text text);
             CREATE TEMP TABLE telegram_failed_queue(id bigserial primary key,chat_id text not null,
               payload_json jsonb not null,attempt_count integer not null,last_error text,
               next_retry_at timestamptz not null,created_at timestamptz not null)`);
@@ -235,6 +235,21 @@ def test_claim_and_queue():
           await deliver(db,env,event,send,wait);
           await deliver(db,env,{...event,event_key:event.event_key+'2'},send,wait);
           assert.equal(calls,1);
+          const edit={...event,edit_key:'key'};
+          await deliver(db,env,edit,send,wait);
+          assert.equal(calls,1);
+          const changed={...edit,text:event.text+' updated'};
+          const unchanged=async(url)=>{
+            calls++;
+            assert.ok(url.endsWith('/editMessageText'));
+            return {status:400,json:async()=>({description:'Bad Request: message is not modified'})};
+          };
+          await deliver(db,env,changed,unchanged,wait);
+          await deliver(db,env,changed,send,wait);
+          assert.equal(calls,2);
+          assert.equal((await db.query('SELECT last_rendered_text FROM trinity_signal_locks')).rows[0].last_rendered_text,changed.text);
+          await deliver(db,env,{...edit,text:event.text+' final'},send,wait);
+          assert.equal(calls,3);
           const other={...event,signal_key:'other',event_key:event.event_key+'3'};
           const fail=async()=>{throw Error('timeout')};
           await deliver(db,env,other,fail,wait);

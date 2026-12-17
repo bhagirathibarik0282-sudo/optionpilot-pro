@@ -20,7 +20,7 @@ FIELDS = ("date_ist engine leg symbol side strike signal_ist entry_ist exit_ist 
 class Ledger:
     def __init__(self):
         url = os.getenv("TRINITY_DATABASE_URL") or os.environ["DATABASE_URL"]
-        self.pool = ThreadedConnectionPool(1, 2, url, connect_timeout=3,
+        self.pool = ThreadedConnectionPool(1, 5, url, connect_timeout=3,
                                           options="-c statement_timeout=3000")
         self.export_lock = threading.Lock()
         self.day = None
@@ -46,6 +46,10 @@ class Ledger:
             cur.execute("""CREATE TABLE IF NOT EXISTS trinity_events
                         (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
                         day date NOT NULL, kind text NOT NULL, payload jsonb NOT NULL)""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS trinity_daily_journal(day date PRIMARY KEY,payload jsonb NOT NULL)""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS trinity_manual_feedback(
+                signal_key text PRIMARY KEY, day date NOT NULL, status text NOT NULL CHECK(status IN ('ZONE','LATE','MISSED')),
+                actor bigint NOT NULL, recorded_at timestamptz NOT NULL DEFAULT now(),slippage_inr numeric,fill_price numeric)""")
             cur.execute("CREATE INDEX IF NOT EXISTS trinity_events_day ON trinity_events(day,id)")
             cur.execute("INSERT INTO trinity_risk_state VALUES (1,%s) ON CONFLICT DO NOTHING",
                         (Json(initial()),))

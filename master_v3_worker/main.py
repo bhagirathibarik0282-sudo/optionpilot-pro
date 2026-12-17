@@ -27,6 +27,7 @@ from db import (
     save_kv, save_trade, load_causal_state, save_causal_snapshot,
 )
 from trinity import contracts
+from desk_feed import start_feed, update_spot
 from telegram_3ch_notifier import tier1_cw
 from trinity_runtime import Trinity
 from strategy import CAUSAL_SYMBOLS, Causal5mEngine, CleanMasterV3Engine
@@ -64,7 +65,7 @@ def telegram_call(method: str, params: dict[str, Any], timeout: int) -> tuple[An
 
 
 def tg_send(msg: str) -> bool:
-    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+    if getattr(globals().get("rt"),"trinity",None) or not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
         return False
     _, error = telegram_call(
         "sendMessage",
@@ -128,6 +129,8 @@ class WorkerRuntime:
         self.today = datetime.now(IST).strftime("%Y-%m-%d")
         self.engine = CleanMasterV3Engine(self.today)
         self.kite: KiteConnect | None = None
+        self.last_tick_received_ts = time.time()
+        self.restart_socket = None
         self.kws: KiteTicker | None = None
         self.causal: Causal5mEngine | None = None
         self.causal_lock = threading.Lock()
@@ -339,13 +342,13 @@ class WorkerRuntime:
         nfo_inst = self.kite.instruments("NFO")
         bfo_inst = self.kite.instruments("BFO")
 
-        want_nse = set(hw_syms) | set(SECTOR_INDICES) | {"NIFTY 50"}
+        want_nse = set(hw_syms) | set(SECTOR_INDICES) | {"NIFTY 50", "INDIA VIX"}
         for r in nse_inst:
             if r["tradingsymbol"] in want_nse:
                 tok = int(r["instrument_token"])
                 tokens.append(tok)
-                kind = "SPOT" if r["tradingsymbol"] == "NIFTY 50" else "CAUSAL"
-                token_to_meta[tok] = {"kind": kind, "symbol": "NIFTY" if kind == "SPOT" else r["tradingsymbol"]}
+                kind = "SPOT" if r["tradingsymbol"] in ("NIFTY 50","INDIA VIX") else "CAUSAL"
+                token_to_meta[tok] = {"kind": kind, "symbol": "NIFTY" if r["tradingsymbol"] == "NIFTY 50" else r["tradingsymbol"]}
 
         for r in bse_inst:
             if r["tradingsymbol"] == "SENSEX":
@@ -371,6 +374,7 @@ class WorkerRuntime:
                         tok = int(r["instrument_token"])
                         tokens.append(tok)
                         token_to_meta[tok] = dict(kind="OPT", symbol=sym, strike=strike, side=side, expiry=expiry)
+                        self.trinity.instruments[sym,expiry,strike,side] = exch+":"+r["tradingsymbol"]
                         self.trinity.lots[(sym, expiry, strike, side)] = int(r.get("lot_size") or 0)
                 return
             cands = {}
@@ -400,6 +404,7 @@ class WorkerRuntime:
 
         if self.trinity:
             self.trinity.reset()
+            self.trinity.index_tokens={m["symbol"]:t for t,m in token_to_meta.items() if m["kind"]=="SPOT"}
             # Keep Tier1_CW separate from the strategy's 3–7/8 DTE catalog.
             self.trinity.tiers = {
                 symbol: tier1_cw(rows, symbol, today_d)
@@ -428,6 +433,7 @@ class WorkerRuntime:
             ws.subscribe(tokens)
             ws.set_mode(ws.MODE_FULL, tokens)
             self.connected = True
+            if self.trinity: return
             tg_send(
                 f"✅ <b>Clean Master V3 Connected</b> ({EXECUTION_MODE} mode)\n"
                 f"User: {profile.get('user_name', 'OK')} | Tokens: {len(tokens)}\n"
@@ -439,6 +445,7 @@ class WorkerRuntime:
             if _ws is not self.kws:
                 return
             now_ep = time.time()
+            if ticks: self.last_tick_received_ts = now_ep
             self.last_tick_ist = datetime.fromtimestamp(now_ep, IST).strftime("%H:%M:%S")
             for tk in ticks:
                 meta = token_to_meta.get(tk["instrument_token"])
@@ -451,8 +458,7 @@ class WorkerRuntime:
                 elif meta["kind"] == "SPOT" and ltp > 0:
                     self.latest_spot[meta["symbol"]] = ltp
                     if self.trinity:
-                        with self.trinity.lock:
-                            self.trinity.spots[meta["symbol"]] = (ltp, now_ep)
+                        update_spot(self.trinity,meta["symbol"],tk,now_ep)
                 elif meta["kind"] == "OPT":
                     if self.trinity:
                         self.trinity.quote(meta, tk, now_ep)
@@ -476,6 +482,19 @@ class WorkerRuntime:
                 self.causal.mark_interruption(time.time())
             self.connected = False
 
+        def restart_socket(old):
+            if old is not self.kws: return
+            self.last_tick_received_ts = time.time()
+            replacement = KiteTicker(KITE_API_KEY,access_token)
+            replacement.on_connect, replacement.on_ticks, replacement.on_close = on_connect,on_ticks,on_close
+            self.kws = replacement
+            from twisted.internet import reactor
+            def reconnect():
+                try: old.close()
+                finally: replacement.connect(threaded=True)
+            reactor.callFromThread(reconnect)
+        self.restart_socket = restart_socket
+        self.last_tick_received_ts = time.time()
         self.kws.on_connect = on_connect
         self.kws.on_ticks = on_ticks
         self.kws.on_close = on_close
@@ -513,6 +532,7 @@ class WorkerRuntime:
                 self.connected = False
                 self.persist_engine_state()
 
+            if self.trinity: continue
             # Weekday 08:50 AM IST 1-Tap Login Reminder
             if now.weekday() < 5 and hm == MORNING_LOGIN_REMINDER_HM and self.reminder_sent_date != day_str and not self.connected:
                 self.reminder_sent_date = day_str
@@ -732,10 +752,10 @@ def on_startup() -> None:
             f"Tap to connect Kite: {kite_login_url()}"
         )
     if rt.trinity:
-        threading.Thread(target=trinity_ops_loop, daemon=True).start()
+        start_feed(rt)
         threading.Thread(target=rt.trinity.run, args=(rt,), daemon=True).start()
     threading.Thread(target=rt.minute_loop, daemon=True).start()
-    threading.Thread(target=telegram_poll_loop, daemon=True).start()
+    if not rt.trinity: threading.Thread(target=telegram_poll_loop, daemon=True).start()
 
 
 @app.on_event("shutdown")
@@ -747,7 +767,8 @@ def flush_causal_writes() -> None:
 @app.get("/health")
 def health() -> dict[str, Any]:
     ledger = rt.trinity.ledger if rt.trinity else None
-    return {"trinity_session_counts_since_start": ledger.counts if ledger else {},
+    return {"desk_armed":{s:bool(h.get("armed")) for s,h in rt.trinity.health.items()} if rt.trinity else {},
+            "trinity_session_counts_since_start": ledger.counts if ledger else {},
             "trinity_count_date": ledger.day if ledger else None,
             "oldest_missing_candle_end": rt.oldest_candle_gap,
             "trinity_ops_configured": bool(os.getenv("TRINITY_OPS_BOT_TOKEN") and os.getenv("TRINITY_OPS_CHAT_ID")),

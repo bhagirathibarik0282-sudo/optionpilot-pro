@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 from math import isfinite
 import json
 import os
+from desk_rules import get_allowed_lots, gate, buy_zone, HARD_STOP_PNL, fresh_option
 from config import IST, EXECUTION_MODE
 
 from telegram_formatter import (MASTER, MWR, PANIC, SX, PE, ENGINE_RULES,
@@ -87,10 +88,13 @@ def rollover(s, ts):
     if s["week"] != monday:
         s.update(week=monday, weekly=0., week_stop=False)
     if s["day"] != day.isoformat():
+        s.pop("desk", None)
         s.update(day=day.isoformat(), daily=0., day_stop=False, counts={}, stops={}, exits={}, entries={}, features={}, spot_samples={}, signal_dedupe={}, signal_seen={}, signal_bars={})
 
 
 def bid_ok(q, now):
+    if q and q.get("packet_symbol"):
+        return fresh_option(q["packet_symbol"],q,now)
     return bool(q and finite(q.get("ts")) and abs(now - q["ts"]) <= 30
                 and q.get("received", q["ts"]) <= now and finite(q.get("bid")) and q["bid"] > 0)
 
@@ -152,11 +156,17 @@ def admit(s, f, signal, q, now, gap, *, recorder_paper=False):
     duplicate = dedupe_reason(s, f, signal, now)
     if duplicate:
         return duplicate
+    desk = f.get("desk_v23")
+    if desk:
+        why = gate(f, engine, side, now)
+        if why: return why
+        if not fresh_option(symbol,q,now) or any(abs(now-f[k])>15 for k in ("spot_ts","vix_ts")):
+            return "STALE_QUOTE_ENTRY_BLOCK"
     if recorder_paper:
         # Explicit virtual snapshot fill, never a live execution or a claimed
         # post-signal exchange tick. Receipt must precede the signal cutoff.
         if (EXECUTION_MODE != "PAPER" or now < f["signal_t"] or not quote_ok(q, now)
-                or not finite(q.get("received")) or q["received"] > f["signal_t"]
+                or not finite(q.get("received")) or q["received"] > (now if desk else f["signal_t"])
                 or not finite(q.get("quote_age_seconds")) or abs(q["quote_age_seconds"]) > 30):
             return "QUOTE"
     elif (not f["signal_t"] < now or not quote_ok(q, now)
@@ -184,10 +194,18 @@ def admit(s, f, signal, q, now, gap, *, recorder_paper=False):
             return "CORE_LOCK"
         if s["counts"].get(idx, 0) >= ENGINE_RULES[MASTER]["max_trades"] or s["stops"].get(idx, 0) >= 1:
             return "LEG_LIMIT"
-    p = dict(f, engine=engine, leg=leg, side=side, strike=strike, entry_t=now,
+    lots = 1
+    if desk:
+        concurrent=any(pos["side"]==side and pos.get("lots",1)==2 for pos in s["positions"].values())
+        lots=get_allowed_lots(s["daily"],concurrent)
+        if not lots: return "DAILY_BREAKER"
+        zone=buy_zone(engine,symbol,q["ask"],f["lot_size"],spread,f["signal_t"])
+        if zone["lower_buy"]>zone["upper_buy"]: return "INVALID_BUY_ZONE"
+        f.update(zone)
+    p = dict(f, lots=lots, ltp=q.get("ltp"), engine=engine, leg=leg, side=side, strike=strike, entry_t=now,
              entry_ask=q["ask"], bid=q["bid"], peak=q["bid"], spread_pct=spread,
              trade_no=s["counts"].get(idx, 0)+1, tick_age_s=now-q["ts"],
-             entry_quote_t=q["ts"], cost_inr=COST[symbol], forced=None,
+             entry_quote_t=q["ts"], cost_inr=COST[symbol]*lots, forced=None,
              date_ist=s["day"], signal_ist=local(f["signal_t"]).isoformat(),
              entry_ist=local(now).isoformat(), latency_ms=round((now-f["signal_t"])*1000))
     dedupe_key = signal_dedupe_key(f, signal)
@@ -230,14 +248,16 @@ def mark(s, quotes, now):
     for k, p in s["positions"].items():
         q = quotes.get((p["symbol"], p["expiry"], p["strike"], p["side"]))
         if bid_ok(q, now):
-            p["exit_quote_t"] = q["ts"]
+            p["exit_quote_t"] = q.get("received",q["ts"])
+            p["ltp"] = q.get("ltp")
             p["bid"] = q["bid"]
             p["peak"] = max(p["peak"], q["bid"])
         else:
             missing.add(k)
-    floating = sum((p["bid"] - p["entry_ask"]) * p["lot_size"] - p["cost_inr"]
+    floating = sum((p["bid"] - p["entry_ask"]) * p["lot_size"] * p.get("lots",1) - p["cost_inr"]
                    for p in s["positions"].values())
-    if s["daily"] + floating <= -3500:
+    # Older replay fixtures retain their original portfolio guard.
+    if (s["daily"] <= HARD_STOP_PNL if s.get("desk_v23") else s["daily"] + floating <= -3500):
         s["day_stop"] = True
     if s["weekly"] + floating <= -8000:
         s["week_stop"] = True
@@ -253,7 +273,7 @@ def mark(s, quotes, now):
         if not why:
             continue
         pts = p["bid"] - p["entry_ask"]
-        net = round(pts * p["lot_size"] - p["cost_inr"], 2)
+        net = round(pts * p["lot_size"] * p.get("lots",1) - p["cost_inr"], 2)
         closed.append(dict(p, exit_ist=local(now).isoformat(), exit_bid=p["bid"],
                            exit_reason=why, raw_pts=pts, net_pnl_inr=net))
         idx = p["engine"] + "/" + p["symbol"]
@@ -261,6 +281,7 @@ def mark(s, quotes, now):
         if why == "SL":
             s["stops"][idx] = s["stops"].get(idx, 0) + 1
         s["daily"] += net
+        if s.get("desk_v23") and s["daily"]<=HARD_STOP_PNL: s["day_stop"]=True
         s["weekly"] += net
         del s["positions"][k]
     return closed, missing

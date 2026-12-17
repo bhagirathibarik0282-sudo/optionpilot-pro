@@ -66,9 +66,17 @@ export function createSettingsController(options:{api:(method:string,body:any)=>
     const cb=update.callback_query,msg=cb?.message??update.message,chat=String(msg?.chat?.id??''),data=cb?.data;
     if(!chats[chat])return;
     const command=typeof msg?.text==='string'?msg.text.trim().split(/\s/)[0].replace(/@\w+$/,''):'';
-    if(!cb&&!['/settings','/report'].includes(command))return;
+    if(!cb&&!['/settings','/report','/desk'].includes(command))return;
     const addressed=msg?.text?.trim().split(/\s/)[0].split('@')[1];
     if(!cb&&addressed&&options.botUsername&&addressed.toLowerCase()!==options.botUsername.toLowerCase())return;
+    if((!cb&&command==='/desk') || (cb&&typeof data==='string'&&data.startsWith('td:'))){
+      if(cb)await api('answerCallbackQuery',{callback_query_id:cb.id});
+      const actor=cb?.from??msg.from;
+      if(!await allowed(chat,actor))return;
+      const {deskAction}=await import('./trinity-desk-actions.js');
+      const reply=await deskAction(chats[chat],cb?data:'desk',actor.id,msg.message_id);
+      return api('sendMessage',{chat_id:chat,text:reply.slice(0,4000),disable_notification:true});
+    }
     if(cb&&(typeof data!=='string'||!data.startsWith('cfg:')))return;
     if(!await allowed(chat,cb?.from??msg?.from)){if(cb)await api('answerCallbackQuery',{callback_query_id:cb.id,text:'Group admin only',show_alert:true});return;}
     if(cb)await api('answerCallbackQuery',{callback_query_id:cb.id});
@@ -100,7 +108,7 @@ export function startTelegramSettings(env:NodeJS.ProcessEnv=process.env,options:
       const target=await api('getChat',{chat_id:chat});
       const titles={NIFTY:'OptionPilot Nifty',SENSEX:'OptionPilot SENSEX',BANKNIFTY:'OptionPilot BANKNIFTY'};
       if(String(target.id)!==chat||!['group','supergroup'].includes(target.type)||target.title!==titles[symbol])throw Error('SETTINGS_DESTINATION_MISMATCH');
-      await api('setMyCommands',{scope:{type:'chat',chat_id:chat},commands:[{command:'settings',description:'Choose message parameters'},{command:'report',description:'Get your saved report format'}]});
+      await api('setMyCommands',{scope:{type:'chat',chat_id:chat},commands:[{command:'desk',description:'Desk status'},{command:'settings',description:'Choose message parameters'},{command:'report',description:'Get your saved report format'}]});
       if(!store.announced(chat)){store.markAnnounced(chat);const message=await api('sendMessage',{chat_id:chat,...settingsPanel(store.get(chat))});console.log('[TELEGRAM_SETTINGS_MENU]',JSON.stringify({symbol,messageId:message.message_id}));}
     }
     console.log('[TELEGRAM_SETTINGS] polling active; legacyDelivery=false; scheduledDelivery=false');

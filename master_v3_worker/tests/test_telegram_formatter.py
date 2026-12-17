@@ -61,7 +61,7 @@ def test_buy(engine, sl, tgt, hold, limit):
         "₹101.00",
         f"max_hold {hold}m",
         "DELAYED",
-        "3380.00",
+        "4380.00",
         f"1/{limit}",
         RULE_HASH,
         "vwap 80000",
@@ -186,7 +186,7 @@ def relay(source):
                    TELEGRAM_CHAT_ID_SENSEX:'22',TELEGRAM_CHAT_ID_BANKNIFTY:'33'};
         const event={signal_key:'key',contract:{engine:'MWR_ATM'},date_ist:'2026-12-17',
           symbol:'SENSEX',event_key:'trinity:2026-12-17:SENSEX:buy:test',
-          text:'PAPER • SENSEX | BUY NOW', expires:Date.now()/1000+60};
+          text:'OPTIONPILOT PRO | TRINITY-v2.3 DESK\\nSENSEX • BUY NOW', expires:Date.now()/1000+60};
         const ok=async()=>({status:200,json:async()=>({ok:true,result:{message_id:42,chat:{id:22}}})});
         const waits=[], wait=async n=>waits.push(n);
         """ + source], cwd=root, check=True, timeout=15
@@ -296,10 +296,10 @@ def test_paper_deadline_and_target_match_real_exits(engine, leg, minutes, target
     assert reason(p, T + minutes * 60 - 1) is None
     assert reason(p, T + minutes * 60) == f"TIME_{minutes}M"
     if target is None:
-        assert "PAPER no fixed TGT" in msg
+        assert "MODEL no fixed TGT" in msg
         assert reason(dict(p, bid=130, peak=130), T + 1) is None
     else:
-        assert f"PAPER TGT ₹{target}.00" in msg
+        assert f"MODEL TGT ₹{target}.00" in msg
         assert reason(dict(p, bid=target, peak=target), T + 1) == "TGT"
 
 

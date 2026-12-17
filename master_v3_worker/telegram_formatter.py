@@ -9,15 +9,30 @@ from config import IST
 PANIC = "ENG_A_PANIC_SKEW_1ITM"
 MWR = "MWR_ATM"
 MASTER = "Clean_Master_V3_1ITM"
+SX = "SX_CE_RUN_SL10"
+PE = "PE_V3_FIXED_GAP"
+
+# Reference levels are shared unless the locked PAPER leg has an override.
+# A None target means the leg has no fixed take-profit.
 ENGINE_RULES = {
-    MASTER: dict(sl=-10, tgt=20, max_hold=30, max_trades=2),
-    MWR: dict(sl=-15, tgt=25, max_hold=45, max_trades=1, sensex_cap=0.40),
-    PANIC: dict(sl=-15, tgt=25, max_hold=45, max_trades=None),
+    MASTER: dict(sl=-10, tgt=20, max_hold=30, max_trades=2,
+                 paper={SX: dict(max_hold=45, tgt=None)}),
+    MWR: dict(sl=-15, tgt=25, max_hold=45, max_trades=1, sensex_cap=0.40,
+              paper={"*": dict(max_hold=30)}),
+    PANIC: dict(sl=-15, tgt=25, max_hold=45, max_trades=None,
+                paper={"*": dict(max_hold=20, tgt=None)}),
 }
-RULE_VERSION = "tg-v1"
+RULE_VERSION = "tg-v2"
 RULE_HASH = hashlib.sha256(
     json.dumps(ENGINE_RULES, sort_keys=True, separators=(",", ":")).encode()
 ).hexdigest()
+
+
+def paper_limits(p):
+    rule = ENGINE_RULES[p["engine"]]
+    overrides = rule["paper"]
+    leg = overrides.get(p["leg"], overrides.get("*", {}))
+    return leg.get("max_hold", rule["max_hold"]), leg.get("tgt", rule["tgt"])
 
 
 def spread_blocked(engine, symbol, spread):
@@ -59,10 +74,12 @@ def armor(day, stopped):
 def buy(p, day, age, deadline):
     r = ENGINE_RULES[p["engine"]]
     a = p["entry_ask"]
+    minutes, target = paper_limits(p)
+    take_profit = "no fixed TGT" if target is None else f"TGT ₹{price(a, target)}"
     return (
         f"Ask ₹{a:.2f} • Max Buy (+1%) ₹{price(a,1)}"
         f'\nReference SL ({r["sl"]}%) ₹{price(a,r["sl"])} • TGT (+{r["tgt"]}%) ₹{price(a,r["tgt"])} • max_hold {r["max_hold"]}m'
-        f'\nPAPER exit by {deadline:%H:%M:%S} IST or earlier • {p["leg"]}'
+        f'\nPAPER {take_profit} • hold limit {minutes}m • exit by {deadline:%H:%M:%S} IST or earlier • {p["leg"]}'
         f'\ntick_age_s {age:.1f} [{badge(age)}] • spread_pct {p.get("spread_pct","UNKNOWN")}%'
         f'\nspot {p.get("spot","UNKNOWN")} • vwap {p.get("vwap","UNKNOWN")}'
         f'\n{armor(day,False)} • trade_no/max_trades {p.get("trade_no","UNKNOWN")}/{r["max_trades"] or "uncapped"}'

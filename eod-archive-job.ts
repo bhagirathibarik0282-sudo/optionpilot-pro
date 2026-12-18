@@ -1,3 +1,4 @@
+import { driveFirst, verifiedNewCopy } from "./eod-storage-policy.js";
 import pg, { type PoolClient } from "pg";
 import { archiveKey, decideEodArchive, isWeekdayTradingCandidate, resolveEodTradingDate } from "./eod-archive-core.js";
 import { uploadEodArchiveToDrive } from "./eod-drive-upload.js";
@@ -64,8 +65,12 @@ export async function sourceCounts(client: PoolClient, tradingDate: string) {
 }
 
 export async function alreadyDriveVerified(client: PoolClient, tradingDate: string) {
-  const q = await client.query("SELECT r.status, p.payload->>'schemaVersion' AS version FROM eod_archive_runs r LEFT JOIN eod_archive_payloads p USING (trading_date) WHERE r.trading_date=$1::date", [tradingDate]);
-  return q.rows[0]?.status === "DRIVE_VERIFIED" && q.rows[0]?.version === "EOD_ARCHIVE_V2";
+  const q = await client.query(`SELECT r.status, p.payload->>'schemaVersion' AS version,
+    (p.trading_date IS NULL AND to_jsonb(r)->>'archive_destination' =
+      'DRIVE_ONLY_V2:' || (to_jsonb(r)->>'drive_file_id')
+      AND to_jsonb(r)->>'checksum_sha256' ~ '^[a-f0-9]{64}$'
+      AND to_jsonb(r)->>'drive_verified_at' IS NOT NULL) AS remote FROM eod_archive_runs r LEFT JOIN eod_archive_payloads p USING (trading_date) WHERE r.trading_date=$1::date`, [tradingDate]);
+  return q.rows[0]?.status === "DRIVE_VERIFIED" && (q.rows[0]?.version === "EOD_ARCHIVE_V2" || q.rows[0]?.remote === true);
 }
 
 export async function buildPayload(client: PoolClient, tradingDate: string) {
@@ -112,6 +117,10 @@ export async function runEodArchive(nowIso = new Date().toISOString()) {
     }
 
     const key = archiveKey(tradingDate);
+    const firstRun = driveFirst(process.env.EOD_DRIVE_FIRST, tradingDate, nowIso,
+      allowBackfillOverride || !!process.env.EOD_ARCHIVE_TRADING_DATE) &&
+      (await client.query(`SELECT 1 FROM eod_archive_runs WHERE trading_date=$1::date
+        UNION ALL SELECT 1 FROM eod_archive_payloads WHERE trading_date=$1::date LIMIT 1`,[tradingDate])).rowCount === 0;
     await client.query(`
       INSERT INTO eod_archive_runs (trading_date, archive_key, started_at, status, record_count, archive_destination, error, cleanup_allowed, updated_at)
       VALUES ($1::date,$2,now(),'STARTED',$3,'POSTGRES:eod_archive_payloads',NULL,false,now())
@@ -125,6 +134,25 @@ export async function runEodArchive(nowIso = new Date().toISOString()) {
       const payload = await buildPayload(client, tradingDate);
       if (!payload) throw new Error("ARCHIVE_PAYLOAD_EMPTY");
       const payloadJson = JSON.stringify(payload);
+
+      let uploadError: unknown;
+      if (firstRun) {
+        let remote;
+        try {
+          remote = await verifiedNewCopy(tradingDate,payload,payloadJson,uploadEodArchiveToDrive);
+        } catch (err) { uploadError = err || new Error("DRIVE_UPLOAD_FAILED"); }
+        if (remote) {
+          const saved = await client.query(`
+            UPDATE eod_archive_runs SET status='DRIVE_VERIFIED',completed_at=now(),drive_file_id=$2,
+              checksum_sha256=$3,drive_verified_at=now(),archive_destination=$4,
+              error=NULL,cleanup_allowed=false,updated_at=now()
+            WHERE trading_date=$1::date AND archive_key=$5 AND status='STARTED'
+          `,[tradingDate,remote.fileId,remote.checksumSha256,`DRIVE_ONLY_V2:${remote.fileId}`,key]);
+          if (saved.rowCount !== 1) throw Error("EOD_RECEIPT_MISSING");
+          return {ok:true,status:"DRIVE_VERIFIED",tradingDate,archiveKey:key,recordCount:total,
+            counts,driveFileId:remote.fileId,checksumSha256:remote.checksumSha256,cleanupAllowed:false};
+        }
+      }
 
       await client.query("BEGIN");
       await client.query(`
@@ -142,6 +170,7 @@ export async function runEodArchive(nowIso = new Date().toISOString()) {
 
       let drive;
       try {
+        if (uploadError) throw uploadError;
         drive = await uploadEodArchiveToDrive(tradingDate, payloadJson);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);

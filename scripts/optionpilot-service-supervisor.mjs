@@ -107,7 +107,48 @@ async function setManualWindow(minutes) {
 const controlPanel = createRuntimeControlPanel({
   env, now, status, start: minutes => setManualWindow(minutes), stop: () => setManualWindow(0),
 });
+// Public OAuth information is static and independent of the market runtime.
+const journalPages = new Map([
+  ['/journal', ['A market journal for private research', [
+    ['What the journal does', 'OptionPilot Pro Journal helps its operator review Indian index market observations and simulated trades after the session. It keeps a dated record for replay and comparison.'],
+    ['Why connect Google Drive?', 'The operator can connect a Google account to save journals, end-of-day archives and encrypted weekly database backups. The app reads back files to check uploads. The connected email helps the operator identify the account.'],
+    ['Who can use it?', 'The journal is for the operator’s own research. This public site provides information only. It does not provide access to the journal, trading records or backups.']
+  ]]],
+  ['/journal/privacy', ['Privacy policy', [
+    ['Google account data', 'With your consent, OptionPilot Pro Journal reads your Google account email to show which account is connected. The drive.file permission covers files the app creates or that you explicitly make available to it. The app uses file IDs, names, folder references, sizes, checksums and file contents to save, locate and check journals and backups.'],
+    ['Storage and access', 'The app runs on Railway and uses PostgreSQL. It stores connection details including the account email and encrypted refresh credentials so scheduled jobs can run while you are away. Google Drive holds the exported files. The operator and hosting providers process data for these functions. Drive sharing settings determine who else can access exported files.'],
+    ['Limits on use', 'Google user data is used for account identification, archiving and recovery. It is not sold, used for advertising or used to train general AI models. Use and transfer of Google API data follow the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including Limited Use requirements.'],
+    ['Retention and deletion', 'Connection records and archives can persist until removed. To stop future access, revoke OptionPilot in <a href="https://myaccount.google.com/connections">Google Account connections</a>. Revocation does not delete stored copies. Remove unwanted exports in Drive and empty the bin when ready. For server-side deletion, contact the operator using the support email shown on the Google consent screen. Backup copies may remain until replaced or deleted.']
+  ]]],
+  ['/journal/terms', ['Terms of use', [
+    ['Access', 'Use the journal only with accounts and files you are authorised to manage. Keep credentials private and review sharing permissions for your backup folder.'],
+    ['Research use', 'Journal entries and paper trades are for personal research. Simulated results can differ from real executions. The journal provides no investment advice or guarantee of returns.'],
+    ['Availability and backups', 'Market feeds, hosting and Drive access can be interrupted. Verify exports and maintain an independent backup before removing original records.'],
+    ['Ending access', 'You can stop using the journal and revoke its Google access at any time. See the privacy policy for file removal and support.']
+  ]]]
+]);
+function serveJournalInfo(req, res) {
+  const path = req.url?.split('?', 1)[0];
+  const page = journalPages.get(path);
+  if (!page) return false;
+  if (!['GET', 'HEAD'].includes(req.method)) {
+    res.writeHead(405, { Allow: 'GET, HEAD' });
+    res.end();
+    return true;
+  }
+  const [title, sections] = page;
+  const html = `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${title} | OptionPilot Pro Journal</title>
+<style>body{margin:auto;max-width:44rem;padding:5vw 6vw 3rem;background:#f7f9f6;color:#152c36;font:1.05rem/1.65 system-ui}header{font-weight:750}nav{display:flex;gap:1.2rem;flex-wrap:wrap;border-bottom:1px solid #b9cec9;padding:1rem 0}a{color:#006459;text-underline-offset:.22em}h1{font:600 clamp(2.1rem,6vw,3.4rem)/1.09 Georgia;letter-spacing:-.03em}h2{font-size:1.15rem;margin:1.8rem 0 .25rem}p{margin:0}footer{margin-top:3rem;color:#50646a;font-size:.9rem}</style>
+<header>OptionPilot Pro Journal</header><nav><a href="/journal">Home</a><a href="/journal/privacy">Privacy policy</a><a href="/journal/terms">Terms of use</a></nav>
+<main><h1>${title}</h1>${sections.map(([heading, body]) => `<section><h2>${heading}</h2><p>${body}</p></section>`).join('')}</main><footer>Updated 20 December 2026</footer></html>`;
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'", 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' });
+  res.end(req.method === 'HEAD' ? undefined : html);
+  return true;
+}
+
 const server = http.createServer(async (request, response) => {
+  if (serveJournalInfo(request, response)) return;
   // Always available, even when market runtime is stopped; strictly read-only and admin-protected.
   if (new URL(request.url || '/', 'http://localhost').pathname === '/api/debug/schema-contract') {
     if (request.method !== 'GET') return reply(response, 405, { error: 'METHOD_NOT_ALLOWED' });

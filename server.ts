@@ -23263,7 +23263,11 @@ function getRedirectUri(): string {
 app.get("/api/drive/connect", (c) => {
   const clientId = process.env.GOOGLE_CLIENT_ID;
   if (!clientId) return c.json({ error: "GOOGLE_CLIENT_ID not configured" }, 500);
+  if (!driveSession.connectedEmail?.trim()) return c.json({error:"DRIVE_OWNER_UNAVAILABLE"}, 403);
+  const state = randomBytes(32).toString("hex");
+  c.header("Set-Cookie", "__Host-op-drive=" + state + "; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=600");
   const params = new URLSearchParams({
+    state,
     client_id: clientId,
     redirect_uri: getRedirectUri(),
     response_type: "code",
@@ -23275,6 +23279,13 @@ app.get("/api/drive/connect", (c) => {
 });
 
 app.get("/api/drive/callback", async (c) => {
+  const state = c.req.query("state");
+  const cookie = (c.req.header("cookie") || "").split(/;\s*/).find(item => item.startsWith("__Host-op-drive="));
+  if (!state || !/^[a-f0-9]{64}$/.test(state) || cookie !== "__Host-op-drive=" + state)
+    return c.json({error:"DRIVE_STATE_INVALID"}, 403);
+  c.header("Set-Cookie", "__Host-op-drive=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0");
+  const owner = driveSession.connectedEmail?.trim().toLowerCase();
+  if (!owner) return c.json({error:"DRIVE_OWNER_UNAVAILABLE"}, 403);
   const code = c.req.query("code");
   const errorParam = c.req.query("error");
   if (errorParam) {
@@ -23305,33 +23316,24 @@ app.get("/api/drive/callback", async (c) => {
       return c.redirect("/?drive=error");
     }
 
-    // Google can grant email while Drive consent is declined. Do not report a
-    // successful archive connection or replace the saved session in that case.
+    // Authenticate the existing owner before mutating any shared credentials.
+    const profileRes = await fetch("https://www.googleapis.com/oauth2/v2/userinfo", {
+      headers: { Authorization: "Bearer " + tokenJson.access_token },
+      signal: AbortSignal.timeout(10000),
+    });
+    const profile = profileRes.ok ? await profileRes.json() : null;
+    if (profile?.verified_email !== true || typeof profile.email !== "string" ||
+        profile.email.trim().toLowerCase() !== owner)
+      return c.json({error:"DRIVE_OWNER_NOT_VERIFIED"}, 403);
+    if (!tokenJson.refresh_token) return c.json({error:"DRIVE_OFFLINE_ACCESS_REQUIRED"}, 403);
     const permission = await checkDriveFilePermission(tokenJson.access_token);
-    if (!permission.ready) {
-      driveSession.lastError = permission.reason;
-      return c.redirect('/?drive=permission-required');
-    }
+    if (!permission.ready) return c.redirect('/?drive=permission-required');
+    const encrypted = encryptToken(tokenJson.refresh_token);
     driveSession.accessToken = tokenJson.access_token;
     driveSession.accessTokenExpiresAt = Date.now() + (tokenJson.expires_in || 3600) * 1000;
-    if (tokenJson.refresh_token) {
-      driveSession.refreshTokenEncrypted = encryptToken(tokenJson.refresh_token);
-    }
+    driveSession.refreshTokenEncrypted = encrypted;
     driveSession.connectedAt = new Date().toISOString();
     driveSession.lastError = null;
-
-    // Fetch connected account email (minimal profile read, not stored beyond display)
-    try {
-      const profileRes = await fetch("https://www.googleapis.com/oauth2/v2/userinfo", {
-        headers: { Authorization: `Bearer ${tokenJson.access_token}` },
-      });
-      if (profileRes.ok) {
-        const profile = await profileRes.json();
-        driveSession.connectedEmail = profile.email || null;
-      }
-    } catch {
-      // non-fatal — email display is informational only
-    }
 
     persistDriveSession(); // survive restarts/redeploys from this point on
 

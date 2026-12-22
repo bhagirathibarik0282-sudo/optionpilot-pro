@@ -21126,10 +21126,26 @@ function computeProvisionalTradeManagementPlan(
   };
 }
 
+// Per-call, shadow-only evidence. Never retain a KiteSession or broker credentials.
+function v2DirectionEvidence(symbol: V2PremiumSymbol, session: KiteSession, m: IndexMetrics,
+  m10: ReturnType<typeof buildV2MarketBehaviourRegime>, direction: ReturnType<typeof v2DirectionFromRegime>) {
+  const points = v2SpotHistoryForSymbol(session, symbol);
+  const { current, change, dayOpen, pdh, pdl, pdcClose, first15High, first15Low } = m;
+  return {
+    generatedAt: m10.generatedAt, historyCount: points.length,
+    market: { current, change, dayOpen, pdh, pdl, pdcClose, first15High, first15Low },
+    history60m: v2WindowPoints(points, 60).map(({ timestamp, spot, vix }) => ({ timestamp, spot, vix })),
+    regime: m10.regime, conflict: m10.structure?.conflict, windows: m10.windows,
+    directionState: direction.state, directionReason: direction.reason,
+  };
+}
+type V2EvidenceSlot = { value?: ReturnType<typeof v2DirectionEvidence> };
+
 async function buildV2CandidateSelectionCore(
   symbol: V2PremiumSymbol,
   session: KiteSession,
-  maxSnapshots = 20
+  maxSnapshots = 20,
+  evidence?: V2EvidenceSlot
 ) {
   const review = await buildV2CandidateReviewPayload(symbol, session, maxSnapshots);
   const m = session.marketSnapshot?.[symbol];
@@ -21148,6 +21164,10 @@ async function buildV2CandidateSelectionCore(
 
   const m10 = buildV2MarketBehaviourRegime(symbol, session, m);
   const direction = v2DirectionFromRegime(m10);
+  if (evidence) {
+    try { evidence.value = v2DirectionEvidence(symbol, session, m, m10, direction); }
+    catch { /* Missing evidence must never change selection. */ }
+  }
   if (!direction.side) {
     return {
       symbol,
@@ -21339,9 +21359,10 @@ async function buildV2CandidateSelectionCore(
 async function buildV2CandidateSelection(
   symbol: V2PremiumSymbol,
   session: KiteSession,
-  maxSnapshots = 20
+  maxSnapshots = 20,
+  evidence?: V2EvidenceSlot
 ) {
-  const core = await buildV2CandidateSelectionCore(symbol, session, maxSnapshots);
+  const core = await buildV2CandidateSelectionCore(symbol, session, maxSnapshots, evidence);
   const h5 = buildV2ProvisionalIsolationReport(core);
   const h10 = buildV2DevilDetector(symbol, session, core);
   const structureEngine = buildOptionBuyingStructure(symbol, session, { ...core, h10Detector: h10 }, maxSnapshots);
@@ -21608,6 +21629,8 @@ type V2ShadowDecision =
   | "SHADOW_ERROR";
 
 interface V2ShadowObservation {
+  directionEvidence?: V2EvidenceSlot["value"] | "UNKNOWN_UPSTREAM";
+  decisionReason?: string;
   id: string;
   tradingDate: string;
   timestamp: string;
@@ -21775,7 +21798,8 @@ async function captureV2ShadowCycle(session: KiteSession, recorderEntry: Recorde
   // Never throw into that pipeline.
   for (const symbol of ["NIFTY", "BANKNIFTY", "SENSEX"] as V2PremiumSymbol[]) {
     try {
-      const result = await buildV2CandidateSelection(symbol, session, 20);
+      const evidence: V2EvidenceSlot = {};
+      const result = await buildV2CandidateSelection(symbol, session, 20, evidence);
       if (result?.h10Detector) v2RecordDevilReport(result.h10Detector as V2DevilReport);
       const selected = result?.selectedCandidate || null;
       const fingerprint = v2CandidateFingerprint(result);
@@ -21791,6 +21815,8 @@ async function captureV2ShadowCycle(session: KiteSession, recorderEntry: Recorde
         moneynessRole: selected?.moneynessRole ? String(selected.moneynessRole) : null,
         entryPremium: Number(selected?.lastPrice) > 0 ? Number(selected.lastPrice) : null,
         ...build_shadow_context(result),
+        directionEvidence: evidence.value ?? "UNKNOWN_UPSTREAM",
+        decisionReason: result.reason || "UNKNOWN_UPSTREAM",
         executionEligibility: "SHADOW_ONLY",
         fingerprint,
         error: null,
@@ -21811,6 +21837,8 @@ async function captureV2ShadowCycle(session: KiteSession, recorderEntry: Recorde
         moneynessRole: null,
         entryPremium: null,
         ...build_shadow_context(),
+        directionEvidence: "UNKNOWN_UPSTREAM",
+        decisionReason: "SHADOW_ERROR",
         executionEligibility: "SHADOW_ONLY",
         fingerprint: `SHADOW_ERROR|${symbol}`,
         error: msg.substring(0, 300),

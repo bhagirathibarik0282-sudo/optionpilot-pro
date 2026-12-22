@@ -9,6 +9,16 @@ from telegram_formatter import signal_key
 UNKNOWN = "UNKNOWN"
 
 
+def format_patience_status(trades_count, patience=None):
+    if trades_count == 0:
+        return "N/A (0 Trades)"
+    if trades_count < 0:
+        raise ValueError("Negative trade count")
+    if patience is None or str(patience).strip().upper() in ("", UNKNOWN):
+        return "NOT_LOGGED"
+    return str(patience)
+
+
 def fmt(x):
     return UNKNOWN if x is None else f"{x:,.2f}"
 
@@ -140,7 +150,7 @@ def journal(cur, state, clock):
             blocked.get("VIX_LT_13_5")
             or (vix and float(vix) < 13.5 and d.get("valid_feed"))
         )
-        score = "100%" if not state["positions"] and protection else UNKNOWN
+        score = format_patience_status(n)
         text = f"🛡️ CAPITAL PROTECTION DAY (0 Trades)\nAvg VIX {fmt(vix)} • Traps avoided (blocked checks) {sum(blocked.values())} • Patience {score}"
         if state["positions"]:
             text = "🚨 Unresolved positions • 0 closed trades"
@@ -152,7 +162,7 @@ def journal(cur, state, clock):
             f"Best ₹{max(pnl):+.2f} • Worst ₹{min(pnl):+.2f} • Max closed dip ₹{dips(pnl)[0]:.2f}\n"
             f'Taken in zone {quality["ZONE"]} • Good pullbacks {quality["pullback"] if slips else UNKNOWN} • On time (reported) {ratio(quality["ZONE"],known)}\n'
             f'Profit captured {ratio(captured,mfe)} of peak MFE • Good / Bad losses (zone / late) {quality["good"]}/{quality["bad"]}\n'
-            f"Avg absolute slippage ₹{fmt(mean(slips) if slips else None)} vs ₹150"
+            f"Avg absolute slippage ₹{fmt(mean(slips) if slips else None)} vs ₹150 • Patience {format_patience_status(n)}"
         )
     if state["positions"]:
         text += "\n🚨 Reconcile outstanding positions"

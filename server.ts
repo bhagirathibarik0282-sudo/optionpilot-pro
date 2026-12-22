@@ -21722,6 +21722,18 @@ function v2SeedOutcomeFromShadow(obs: V2ShadowObservation): void {
   v2LastOutcomeSeedBySymbol[obs.symbol] = { atMs: nowMs, fingerprint: obs.fingerprint };
 }
 
+function build_shadow_context(result?: Awaited<ReturnType<typeof buildV2CandidateSelection>>) {
+  const ctx = result?.marketContext;
+  const label = (value: unknown) =>
+    typeof value === "string" && value.trim() ? value.trim() : "UNKNOWN_UPSTREAM";
+  return {
+    marketRegime: label(ctx?.marketRegime),
+    currentPressure: label(ctx?.currentPressure),
+    structuralBias: label(ctx?.structuralBias),
+    h4Status: label(result?.h4Gate?.status),
+  };
+}
+
 async function captureV2ShadowCycle(session: KiteSession, recorderEntry: RecorderSnapshot): Promise<void> {
   // The primary Recorder/Truth pipeline is already complete before this runs.
   // Never throw into that pipeline.
@@ -21730,7 +21742,6 @@ async function captureV2ShadowCycle(session: KiteSession, recorderEntry: Recorde
       const result = await buildV2CandidateSelection(symbol, session, 20);
       if (result?.h10Detector) v2RecordDevilReport(result.h10Detector as V2DevilReport);
       const selected = result?.selectedCandidate || null;
-      const ctx: any = result?.marketContext?.marketRegime || result?.marketContext || {};
       const fingerprint = v2CandidateFingerprint(result);
       const observation: V2ShadowObservation = {
         id: `v2shadow-${symbol}-${Date.now()}-${randomBytes(3).toString("hex")}`,
@@ -21743,10 +21754,7 @@ async function captureV2ShadowCycle(session: KiteSession, recorderEntry: Recorde
         strike: Number.isFinite(Number(selected?.strike)) ? Number(selected.strike) : null,
         moneynessRole: selected?.moneynessRole ? String(selected.moneynessRole) : null,
         entryPremium: Number(selected?.lastPrice) > 0 ? Number(selected.lastPrice) : null,
-        marketRegime: ctx?.currentRegime ? String(ctx.currentRegime) : null,
-        currentPressure: (ctx?.pressure || ctx?.currentPressure) ? String(ctx.pressure || ctx.currentPressure) : null,
-        structuralBias: ctx?.structuralBias ? String(ctx.structuralBias) : null,
-        h4Status: result?.h4Gate?.status ? String(result.h4Gate.status) : null,
+        ...build_shadow_context(result),
         executionEligibility: "SHADOW_ONLY",
         fingerprint,
         error: null,
@@ -21766,10 +21774,7 @@ async function captureV2ShadowCycle(session: KiteSession, recorderEntry: Recorde
         strike: null,
         moneynessRole: null,
         entryPremium: null,
-        marketRegime: null,
-        currentPressure: null,
-        structuralBias: null,
-        h4Status: null,
+        ...build_shadow_context(),
         executionEligibility: "SHADOW_ONLY",
         fingerprint: `SHADOW_ERROR|${symbol}`,
         error: msg.substring(0, 300),

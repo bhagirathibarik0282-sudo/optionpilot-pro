@@ -1,6 +1,7 @@
 """BANKNIFTY CH23 v2. Run directly for offline checks."""
 from datetime import datetime, timedelta, timezone
 from itertools import groupby
+from decimal import Decimal
 from math import isfinite
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -17,9 +18,32 @@ def fresh(q, now):
     stamp = q['stamp']
     if not valid(age) or abs(age) > 30:
         return False
-    # A stored age does not advance when the recorder stalls.
-    observed = stamp or q["minute"] - timedelta(seconds=max(0,age))
-    return abs((now - observed).total_seconds()) <= 30
+    return stamp is not None and abs((now-stamp).total_seconds()) <= 30
+
+
+def dec(x):
+    return Decimal(str(x))
+
+
+def integrity(bars, market, t):
+    """Validate source time at capture for history, wall time separately for entry."""
+    k = t.replace(hour=9, minute=15)
+    while k <= t:
+        if k not in market or k not in bars:
+            return 'HISTORY_GAP'
+        row = bars[k]
+        if not row.get('snap') or row['snap'] != market[k].get('snap'):
+            return 'SNAPSHOT_MISMATCH'
+        if not valid(row['age']) or abs(row['age']) > 30 or not row['stamp']:
+            return 'INVALID_CAPTURE'
+        if not valid(row['vol'], row['ltp']) or row['ltp'] <= 0:
+            return 'BAD_VWAP_INPUT'
+        k += MIN
+    for k in (t,t-5*MIN):
+        iv = bars[k]['iv']
+        if not valid(iv) or iv <= 0:
+            return 'INVALID_IV'
+    return None
 
 
 def curve(bars):
@@ -30,6 +54,8 @@ def curve(bars):
         price, volume = q['ltp'], q['vol']
         if not valid(price, volume) or price <= 0 or volume < last:
             return {}
+        price = dec(price)
+        volume = dec(volume)
         delta = volume - last
         last = volume
         total += price
@@ -40,37 +66,53 @@ def curve(bars):
     return out
 
 
-def candidate(bars, market, now):
+def candidate(bars, market, now, reasons=None):
+    def reject(code):
+        if reasons is not None:
+            reasons[code] = reasons.get(code,0)+1
     t = now.replace(second=0, microsecond=0)
     if now.weekday() >= 5 or not '09:20' <= now.strftime('%H:%M') <= '10:59':
         return
-    if t not in market or any(t-i*MIN not in bars for i in (0, 1, 5)):
-        return
+    problem = integrity(bars,market,t)
+    if problem:
+        return reject(problem)
     m, q = market[t], bars[t]
     spot, vix, vw = m['spot'], m['vix'], m['vw']
-    if not valid(spot, vix) or vix < 13.5:
-        return
+    if not valid(spot,vix) or spot <= 0 or vix <= 0:
+        return reject("BAD_MARKET")
+    if vix < 13.5:
+        return reject("VIX")
     if vw is None:
         prices = [x['spot'] for k,x in market.items() if k <= t]
-        if not valid(*prices):
-            return
+        if not valid(*prices) or min(prices) <= 0:
+            return reject("BAD_MARKET")
         vw = sum(prices)/len(prices)
-    if not valid(vw) or not spot > vw > 0 or not fresh(q, now):
-        return
+    if not valid(vw) or vw <= 0:
+        return reject("BAD_MARKET")
+    if not fresh(q,now):
+        return reject("STALE")
+    if spot <= vw:
+        return reject("SPOT_VWAP")
     a, b, l = q['ask'], q['bid'], q['ltp']
     past = bars[t-5*MIN]['iv']
-    if not valid(a,b,l,past,q['iv']) or not 0 < b <= a <= 750 or l <= 0:
-        return
-    spread = (a-b)*100/l
-    change = q['iv'] - past
-    if spread > .50 or change > .25 or a*.15*LOT_SIZE > 3500:
-        return
+    if not valid(a,b,l) or not 0 < b <= a or l <= 0:
+        return reject('BAD_BOOK')
+    spread = (dec(a)-dec(b))*100/dec(l)
+    change = dec(q['iv'])-dec(past)
+    if spread > dec('0.50'):
+        return reject('SPREAD')
+    if change > dec('0.25'):
+        return reject('IV_CHASE')
+    if a > 750 or dec(a)*dec('0.15')*LOT_SIZE > 3500:
+        return reject('CAPITAL')
     line = curve(bars)
-    if not line or not (l > line[t] and bars[t-MIN]['ltp'] <= line[t-MIN]):
-        return
+    if not line:
+        return reject('VOLUME_RESET')
+    if not (dec(l) > line[t] and dec(bars[t-MIN]['ltp']) <= line[t-MIN]):
+        return reject('NO_RECLAIM')
     return dict(trade_date=t.date(), expiry=q['expiry'], strike=q['strike'],
-                entry_ts=now, entry_ask=a, spread_pct=spread, vix_at_entry=vix,
-                iv_5m_chg=change, is_thursday=t.weekday()==3, gap=(spot/vw-1)*100)
+                entry_ts=now, entry_ask=a, spread_pct=float(spread), vix_at_entry=vix,
+                iv_5m_chg=float(change), is_thursday=t.weekday()==3, gap=(spot/vw-1)*100)
 
 
 def deadline(p):
@@ -84,13 +126,13 @@ def close(p, bid, now):
         reason = 'EOD' if due.hour == 15 and due.minute == 15 else 'TIMEOUT'
         if (now-due).total_seconds() > 10:
             bid = None
-    elif bid is not None and bid <= a*.85:
+    elif bid is not None and dec(bid) <= dec(a)*dec('0.85'):
         reason = 'SL'
-    elif bid is not None and bid >= a*1.25:
+    elif bid is not None and dec(bid) >= dec(a)*dec('1.25'):
         reason = 'TARGET'
     else:
         return
-    net = None if bid is None else (bid-a)*LOT_SIZE-40-bid*LOT_SIZE*.001
+    net = None if bid is None else float((dec(bid)-dec(a))*LOT_SIZE-40-dec(bid)*LOT_SIZE*dec('0.001'))
     return dict(exit_ts=min(now,due), exit_bid=bid, exit_reason=reason, pnl_1l=net,
                 pnl_2l=None if net is None else net*2,
                 ret_pct=None if bid is None else (bid/a-1)*100)
@@ -261,9 +303,9 @@ def test():
     bars,market = {},{}
     for i,price in enumerate([101,100,101,101,99,102]):
         t = start+i*MIN
-        bars[t] = dict(minute=t,stamp=t,age=0,ltp=price,vol=100*(i+1),iv=15,
+        bars[t] = dict(snap=str(i),minute=t,stamp=t,age=0,ltp=price,vol=100*(i+1),iv=15,
                        expiry=t.date(),strike=50000,ask=102,bid=101.8)
-        market[t] = dict(spot=100+i,vw=None,vix=13.5)
+        market[t] = dict(snap=str(i),spot=100+i,vw=None,vix=13.5)
     q = bars[now]
     q['iv']=15.25
     check = lambda: candidate(bars,market,now)
@@ -293,6 +335,20 @@ def test():
     for msg in [message('ENTRY',s,p),message('EXIT',s,{**p,**end}),message('EOD',s)]:
         assert 'PAPER' not in msg and 'Do NOT deploy real money' not in msg
     assert 'Thursday Caution' in message('ENTRY',s,p)
+    bars[now-MIN]['ltp']=99
+    for key,field,value in [(now,'iv',0),(now,'snap','wrong'),(now-MIN,'age',180),
+                            (now,'stamp',None),(now-5*MIN,'iv',0)]:
+        old = bars[key][field]
+        bars[key][field] = value
+        assert not check()
+        bars[key][field] = old
+    missing = bars.pop(now-3*MIN)
+    assert not check()
+    bars[now-3*MIN] = missing
+    q.update(ltp=130,ask=130,bid=129.35)
+    assert check()['spread_pct']==.5
+    assert close(dict(p,entry_ask=747),634.95,now)['exit_reason']=='SL'
+    print('PASS history snapshot zero IV and decimal SL/spread')
     print('PASS reclaim IV VIX age SL TARGET TIMEOUT EOD P&L DD streak Telegram')
 
 

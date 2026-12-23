@@ -221,6 +221,33 @@ MARKET = 'market_snapshot_1m'
 OPTION = 'option_snapshot_1m'
 
 
+DEPTH_KIND = "H1_LIVE_EXACT_RAW_DEPTH_1M_V1"
+
+
+def depth_quote(row, p, now, last_seen=0, token=None):
+    """Read captured full-depth evidence only. Never infer price from LTP."""
+    try:
+        if (row['version'] != DEPTH_KIND or row['source'] != 'KITE_WEBSOCKET_FULL'
+                or row['provenance'] != 'LIVE_RUNTIME_EXACT' or row['symbol'] != 'BANKNIFTY'
+                or row['optionSide'] != 'CE' or row['strike'] != p['strike']
+                or row['expiry'] != str(p['expiry']) or row['expiry'] < now.date().isoformat()
+                or type(row['instrumentToken']) is not int or row['instrumentToken'] <= 0
+                or token is not None and row['instrumentToken'] != token):
+            return None
+        stamp, received = (datetime.fromisoformat(row[k].replace('Z','+00:00'))
+                           for k in ('observedAt','receivedAt'))
+        if (not p['entry_ts'] <= stamp <= received <= min(now,deadline(p))
+                or stamp.timestamp() <= last_seen or (now-stamp).total_seconds()>30):
+            return None
+        bid, ask, qty = row['bid'],row['ask'],row['bidQty']
+        if (not valid(bid,ask) or not 0 < bid < ask or type(qty) is not int
+                or qty < LOT_SIZE or isinstance(bid,bool) or isinstance(ask,bool)):
+            return None
+        return dict(stamp=stamp,bid=bid,ask=ask,token=row['instrumentToken'],qty=qty)
+    except (KeyError,ValueError,TypeError,AttributeError,OverflowError):
+        return None
+
+
 class Repository:
     def __init__(self,c):
         self.c = c
@@ -258,6 +285,36 @@ class Repository:
                 sql += " AND option_type='CE' AND expiry >= %s"
             self.queries[table] = sql
             print(table,select,flush=True)
+
+    def depth(self,p=None):
+        """Bound the indexed scan. Optional evidence failure must not abort the ledger."""
+        import psycopg2
+        c = self.c
+        c.execute("SAVEPOINT ch23_depth")
+        try:
+            c.execute("SET LOCAL statement_timeout = 800")
+            if p is None:
+                c.execute("""SELECT created_at FROM public.app_state_log
+                             WHERE kind=%s ORDER BY created_at DESC LIMIT 1""",(DEPTH_KIND,))
+                latest = c.fetchone()
+                print("CH23 depth probe latest UTC",latest['created_at'].astimezone(timezone.utc)
+                      if latest else "NO_ROWS",flush=True)
+                return []
+            c.execute("""SELECT payload FROM (
+                        SELECT payload FROM public.app_state_log
+                        WHERE kind=%s AND created_at >= now()-interval '60 seconds'
+                        ORDER BY created_at DESC LIMIT 500
+                      ) AS recent
+                      WHERE payload->>'symbol'='BANKNIFTY' AND payload->>'optionSide'='CE'
+                        AND payload->>'expiry'=%s AND payload->>'strike'=%s""",
+                      (DEPTH_KIND,str(p['expiry']),str(p['strike'])))
+            return [r['payload'] for r in c.fetchall()]
+        except psycopg2.Error as exc:
+            print('CH23 depth unavailable',exc.pgcode,flush=True)
+            return []
+        finally:
+            c.execute("ROLLBACK TO SAVEPOINT ch23_depth")
+            c.execute("RELEASE SAVEPOINT ch23_depth")
 
     def read(self,table,lo,hi):
         args = [lo.astimezone(timezone.utc),hi.astimezone(timezone.utc)]

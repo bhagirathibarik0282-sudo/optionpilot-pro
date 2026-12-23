@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 import copy
 
 from bnf_ch23_ce_engine import (IST, MIN, MARKET, OPTION, Repository, candidate,
-                                close, deadline, fresh, message, valid)
+                                close, deadline, fresh, message, valid, depth_quote, DEPTH_KIND)
 
 
 def clock():
@@ -84,6 +84,33 @@ def exit_quote(quotes,t,now,p,last_seen=0):
                 and quotes[k]['stamp'].timestamp() >= last_seen
                 and valid(quotes[k]['bid']) and quotes[k]['bid']>0]
     return max(eligible,key=lambda q:q['stamp'],default=None)
+
+
+def audit_depth(rows,p,now,watch,primary):
+    """Track independent observations. H1 evidence is marked observationalOnly."""
+    last = watch.get('depth_last',p['entry_ts'].timestamp())
+    quotes = [q for row in rows if (q:=depth_quote(row,p,now,last))]
+    if not quotes:
+        return
+    tokens = {q['token'] for q in quotes}
+    if len(tokens)!=1 or watch.get('token',quotes[0]['token']) not in tokens:
+        watch['token_conflict'] = True
+        return
+    if watch.get('token_conflict'):
+        return
+    best = max(quotes,key=lambda q:q['stamp'])
+    if len({q['bid'] for q in quotes if q['stamp']==best['stamp']})>1:
+        watch['bid_conflict'] = True
+        return
+    watch.update(token=best['token'],depth_last=best['stamp'].timestamp())
+    if primary is not None:
+        if primary['stamp']==best['stamp']:
+            field = 'same_bid' if primary['bid']==best['bid'] else 'different_bid'
+            watch[field] = watch.get(field,0)+1
+        return
+    watch['depth_only'] = watch.get('depth_only',0)+1
+    watch['last_observation'] = dict(at=best['stamp'].isoformat(),bid=best['bid'],qty=best['qty'])
+    print('CH23 depth observed during primary gap',p['strike'],flush=True)
 
 
 def contract_coverage(bars, start, end, expiry):
@@ -192,6 +219,10 @@ class Session:
                 since=p['entry_ts'].timestamp(),last=None,max_gap=0,incidents=0))
             last_seen = watch['last'] or watch['since']
             q = exit_quote(quotes,t,now,p,last_seen)
+            # A shadow observation cannot overwrite the primary bid, silence an
+            # outage, delay the timer, or authorize a price in a Telegram alert.
+            if now<=deadline(p) and (not q or not watch.get('same_bid')):
+                audit_depth(db.depth(p),p,now,watch,q)
             gap = max(0,now.timestamp()-last_seen)
             watch['max_gap'] = max(watch['max_gap'],int(gap))
             bid = q['bid'] if q else None
@@ -239,6 +270,9 @@ class Session:
             summary = (f"\n09:15 CE {len(report.get('opening',[]))} • Continuous to 10:59 "
                        f"{len(report.get('continuous',[]))} • Late {len(report.get('late',[]))}"
                        f"\nActive bid alerts {incidents}") if report else '\nCE coverage unknown'
+            evidence = list(state.get('bid_watch',{}).values())
+            print('CH23 depth audit', {field:sum(w.get(field,0) for w in evidence)
+                  for field in ['same_bid','different_bid','depth_only','token_conflict','bid_conflict']},flush=True)
             alerts.append(message('EOD',s)+summary+f"\n{label} • Fully evaluated {evaluated}/100 minutes"
                           f"\nDelivery issues {state.get('unconfirmed',0)+state.get('limited',0)+state.get('expired_or_uncertain_buy',0)}")
             state['eod']=True
@@ -258,6 +292,7 @@ def run():
     try:
         with connection:
             db = Repository(connection.cursor())
+            db.depth()
             print('CH23 ready • execution locked • PostgreSQL connected',flush=True)
         session = None
         due = None
@@ -343,7 +378,25 @@ def self_test():
     coverage = contract_coverage(changed,t,t+2*MIN,day)
     assert coverage['late']==[50100] and coverage['continuous']==[50200]
     assert contract_coverage(changed,t,t+MIN,day)['missing']==[50000]
+    raw = dict(version=DEPTH_KIND,source='KITE_WEBSOCKET_FULL',provenance='LIVE_RUNTIME_EXACT',
+               symbol='BANKNIFTY',optionSide='CE',strike=50000,expiry=str(day),instrumentToken=123,
+               observedAt=(t+MIN/6).isoformat(),receivedAt=(t+MIN/5).isoformat(),bid=80,ask=81,bidQty=30)
+    assert depth_quote(raw,p,t+MIN/3)['bid']==80
+    for patchrow in [dict(optionSide='PE'),dict(strike=50100),dict(expiry='2027-01-01'),
+                     dict(bidQty=29),dict(bid=82),dict(observedAt=(t-MIN).isoformat()),
+                     dict(observedAt='invalid'),dict(receivedAt=(t+MIN).isoformat())]:
+        assert not depth_quote({**raw,**patchrow},p,t+MIN/3)
+    assert not depth_quote(raw,p,t+MIN)
+    assert not depth_quote(raw,p,t+MIN/3,token=124)
+    evidence = {}
+    audit_depth([raw],p,t+MIN/3,evidence,None)
+    audit_depth([raw],p,t+MIN/3,evidence,None)
+    assert evidence['depth_only']==1
     s = simulate(better,[],p)
+    s.db.depth.return_value = [raw]
+    assert not s.tick(t+MIN/3)[0] and not s.db.finish.called
+    assert next(iter(s.state['bid_watch'].values()))['depth_only']==1
+    print('PASS exact depth identity, stale, quantity, duplicate and observation isolation')
     k = t+2*MIN
     s.bars[day,50100][k] = dict(better[-1],stamp=k,minute=k)
     warnings = s.tick(k)[0]

@@ -78,11 +78,37 @@ def flush(db,connection,state,send=deliver):
         print('CH23 delivery',outcome,flush=True)
 
 
-def exit_quote(quotes,t,now,p):
+def exit_quote(quotes,t,now,p,last_seen=0):
     eligible = [quotes[k] for k in (t,t-MIN) if k in quotes and fresh(quotes[k],now)
                 and p['entry_ts'] <= quotes[k]['stamp'] <= min(now,deadline(p))
+                and quotes[k]['stamp'].timestamp() >= last_seen
                 and valid(quotes[k]['bid']) and quotes[k]['bid']>0]
     return max(eligible,key=lambda q:q['stamp'],default=None)
+
+
+def contract_coverage(bars, start, end, expiry):
+    """Observe only completed buckets. A returning strike retains its real gaps."""
+    end = min(end,start+104*MIN)
+    n = (end-start)//MIN + 1
+    if n <= 0:
+        return {}
+    opening,late,continuous,missing = [],[],[],[]
+    for (e,k),series in sorted(bars.items()):
+        if e != expiry:
+            continue
+        count = sum(start<=minute<=end for minute in series)
+        if not count:
+            continue
+        if start in series:
+            opening.append(k)
+            if count == n:
+                continuous.append(k)
+            if end not in series:
+                missing.append(k)
+        else:
+            late.append(k)
+    return dict(expiry=str(expiry),through=end.strftime('%H:%M'),opening=opening,
+                late=late,continuous=continuous,missing=missing)
 
 
 class Session:
@@ -129,6 +155,14 @@ class Session:
         s,p,last = db.ledger(day)
         t = now.replace(second=0,microsecond=0)
         nearest = min((e for (e,k),series in self.bars.items() if series),default=None)
+        if nearest is not None and t>self.start:
+            end = min(t-MIN,self.start+104*MIN)
+            old = state.get('contracts',{})
+            if old.get('through') != end.strftime('%H:%M') or old.get('expiry') != str(nearest):
+                report = contract_coverage(self.bars,self.start,end,nearest)
+                state['contracts'] = report
+                if old.get('missing') != report['missing'] or old.get('late') != report['late']:
+                    print('CH23 contract coverage',report,flush=True)
         series = [v for (e,k),v in self.bars.items() if e==nearest and t in v]
         live = any(fresh(v[t],now) for v in series)
         m = self.market.get(t)
@@ -153,23 +187,33 @@ class Session:
                 state['coverage'][hh] = 'COOLDOWN'
         if p:
             quotes = self.bars.get((p['expiry'],p['strike']),{})
-            q = exit_quote(quotes,t,now,p)
+            key = f"{p['expiry']}:{p['strike']}:{p['entry_ts'].isoformat()}"
+            watch = state.setdefault('bid_watch',{}).setdefault(key,dict(
+                since=p['entry_ts'].timestamp(),last=None,max_gap=0,incidents=0))
+            last_seen = watch['last'] or watch['since']
+            q = exit_quote(quotes,t,now,p,last_seen)
+            gap = max(0,now.timestamp()-last_seen)
+            watch['max_gap'] = max(watch['max_gap'],int(gap))
             bid = q['bid'] if q else None
             if q:
-                state['position_seen'] = q['stamp'].timestamp()
-                state['position_stale'] = False
-            elif (now.timestamp()-max(p['entry_ts'].timestamp(),state.get('position_seen',0))>90
-                  and not state.get('position_stale') and now<deadline(p)):
-                alerts.append(message(f"⚠️ BNF {p['strike']} CE BID LOST (>90s) • Verify manually",s))
-                state['position_stale'] = True
+                watch['last'] = q['stamp'].timestamp()
+                if watch.pop('stale',False) and now<deadline(p):
+                    alerts.append(message(f"BNF {p['strike']} CE {p['expiry']} • BID RESTORED • Gap history unknown",s))
+            elif gap>90 and not watch.get('stale') and now<deadline(p):
+                alerts.append(message(f"⚠️ BNF {p['strike']} CE {p['expiry']} BID LOST (>90s) • Verify manually",s))
+                watch['stale'] = True
+                watch['incidents'] += 1
             result = close(p,bid,now)
             if result:
                 p.update(result)
                 db.finish(p)
-                state.pop('position_seen',None)
-                state.pop('position_stale',None)
+                watch['exit_reason'] = result['exit_reason']
+                watch['priced'] = result['exit_bid'] is not None
                 s = db.ledger(day)[0]
-                alerts.append(message('EXIT',s,p))
+                notice = message('EXIT',s,p)
+                if watch['max_gap']>90:
+                    notice = notice.replace('👉 ACTION:', '⚠️ Bid gap >90s • Exit path unverified\n👉 ACTION:')
+                alerts.append(notice)
                 p = None
         elif (live and market_ok and not state['stale'] and s['day'] is not None and s['day']>-3500
               and (not last or now>=last+15*MIN) and '09:20'<=hh<='10:59'):
@@ -190,7 +234,12 @@ class Session:
             coverage = list(state.get('coverage',{}).values())
             evaluated = coverage.count('EVALUATED')
             label = 'NO MARKET DATA / SESSION UNKNOWN' if not self.market else 'COVERAGE UNVERIFIED'
-            alerts.append(message('EOD',s)+f"\n{label} • Fully evaluated {evaluated}/100 minutes"
+            report = state.get('contracts',{})
+            incidents = sum(w['incidents'] for w in state.get('bid_watch',{}).values())
+            summary = (f"\n09:15 CE {len(report.get('opening',[]))} • Continuous to 10:59 "
+                       f"{len(report.get('continuous',[]))} • Late {len(report.get('late',[]))}"
+                       f"\nActive bid alerts {incidents}") if report else '\nCE coverage unknown'
+            alerts.append(message('EOD',s)+summary+f"\n{label} • Fully evaluated {evaluated}/100 minutes"
                           f"\nDelivery issues {state.get('unconfirmed',0)+state.get('limited',0)+state.get('expired_or_uncertain_buy',0)}")
             state['eod']=True
         queue(state,alerts,now)
@@ -288,6 +337,12 @@ def self_test():
     quote = dict(rows[-1],bid=80,stamp=t-timedelta(seconds=1))
     assert exit_quote({t:quote},t,t+MIN/3,p) is None
     assert exit_quote({t:dict(quote,stamp=t+MIN/6)},t,t+MIN/3,p)
+    assert not exit_quote({t:dict(quote,stamp=t+MIN/6)},t,t+MIN/3,p,t.timestamp()+12)
+    changed = {(day,50000):{t:{},t+2*MIN:{}},(day,50100):{t+MIN:{}},
+               (day,50200):{t:{},t+MIN:{},t+2*MIN:{}}}
+    coverage = contract_coverage(changed,t,t+2*MIN,day)
+    assert coverage['late']==[50100] and coverage['continuous']==[50200]
+    assert contract_coverage(changed,t,t+MIN,day)['missing']==[50000]
     s = simulate(better,[],p)
     k = t+2*MIN
     s.bars[day,50100][k] = dict(better[-1],stamp=k,minute=k)
@@ -295,6 +350,14 @@ def self_test():
     assert any('BID LOST' in x for x in warnings)
     assert any('MARKET STALE' in x for x in warnings)
     assert not s.tick(k+MIN/6)[0]
+    s.db.state.return_value = copy.deepcopy(s.state)
+    s = Session(s.db,k+MIN/3)
+    assert not any('BID LOST' in a for a in s.tick(k+MIN/3)[0])
+    s.bars[day+timedelta(days=1),50000][k] = dict(rows[-1],stamp=k+MIN/2,bid=80)
+    assert not any('BID RESTORED' in a for a in s.tick(k+MIN/2)[0])
+    s.bars[day,50000][k] = dict(rows[-1],stamp=k+MIN/2,bid=101)
+    assert any('BID RESTORED' in a for a in s.tick(k+MIN/2)[0])
+    assert not s.tick(k+MIN/2)[0]
     assert any('30m timer exit' in x for x in s.tick(t+30*MIN)[0])
     assert s.db.finish.call_args.args[0]['exit_bid'] is None
     s = simulate([],[])

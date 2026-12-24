@@ -1,0 +1,21 @@
+name: CH23 safe regression
+on:
+  push:
+    branches: [bnf-ch23-safe-hardening]
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: bnf-ch23-worker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m py_compile bnf_ch23_ce_engine.py bnf_ch23_worker.py
+      - run: python bnf_ch23_ce_engine.py
+      - run: python bnf_ch23_worker.py --self-test

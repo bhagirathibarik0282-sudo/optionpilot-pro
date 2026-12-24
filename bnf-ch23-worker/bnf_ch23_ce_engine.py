@@ -280,7 +280,7 @@ class Repository:
             sql = f"""SELECT {select} FROM {table} WHERE symbol='BANKNIFTY'
                       AND minute_bucket > %s AND minute_bucket <= %s"""
             if 'freshness_status' in cols:
-                sql += " AND UPPER(COALESCE(freshness_status::text,'TRUE')) IN ('TRUE','FRESH','LIVE','OK','T','1')"
+                sql += " AND UPPER(COALESCE(freshness_status::text,'UNKNOWN')) IN ('TRUE','FRESH','LIVE','OK','T','1')"
             if table==OPTION:
                 sql += " AND option_type='CE' AND expiry >= %s"
             self.queries[table] = sql

@@ -324,7 +324,15 @@ def run():
                     session.load(now)
                 alerts,due = session.tick(clock())
             flush(db,connection,session.state)
-            wait = 10-(time.monotonic()-started)
+            # After the final possible 30-minute trade, reduce idle DB polling.
+            # An open position always retains the original 10-second cadence.
+            interval = 60 if due is None and now.strftime('%H:%M') >= '11:30' else 10
+            wait = interval-(time.monotonic()-started)
+            if interval == 60:
+                # Do not sleep past the EOD report window.
+                eod = now.replace(hour=15,minute=35,second=0,microsecond=0)
+                if now < eod:
+                    wait = min(wait,(eod-clock()).total_seconds())
             if due:
                 wait = min(wait,(due-clock()).total_seconds())
             time.sleep(max(0,wait))

@@ -83,10 +83,7 @@ def candidate(bars, market, now, reasons=None):
     if vix < 13.5:
         return reject("VIX")
     if vw is None:
-        prices = [x['spot'] for k,x in market.items() if k <= t]
-        if not valid(*prices) or min(prices) <= 0:
-            return reject("BAD_MARKET")
-        vw = sum(prices)/len(prices)
+        return reject("MISSING_SPOT_VWAP")
     if not valid(vw) or vw <= 0:
         return reject("BAD_MARKET")
     if not fresh(q,now):
@@ -362,12 +359,17 @@ def test():
         t = start+i*MIN
         bars[t] = dict(snap=str(i),minute=t,stamp=t,age=0,ltp=price,vol=100*(i+1),iv=15,
                        expiry=t.date(),strike=50000,ask=102,bid=101.8)
-        market[t] = dict(snap=str(i),spot=100+i,vw=None,vix=13.5)
+        market[t] = dict(snap=str(i),spot=100+i,vw=100,vix=13.5)
     q = bars[now]
     q['iv']=15.25
     check = lambda: candidate(bars,market,now)
     p = check()
     assert p and p['is_thursday']
+    market[now]['vw'] = None
+    reasons = {}
+    assert not candidate(bars,market,now,reasons)
+    assert reasons == {'MISSING_SPOT_VWAP': 1}
+    market[now]['vw'] = 100
     q['iv']=15.26
     assert not check()
     q['iv']=15
